@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.18"
+#define PLUGIN_VERSION "1.6.19"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -4133,6 +4133,7 @@ enum ConfigMode
     ConfigMode_CP,          // symmetric control points: 5CP and 3CP
     ConfigMode_KOTH,
     ConfigMode_Stopwatch,   // Attack/Defend and Payload
+    ConfigMode_PayloadRace,
     ConfigMode_CTF
 };
 
@@ -4142,6 +4143,7 @@ static const char g_sConfigModeTokens[][] = {
     "3cp",
     "koth",
     "stopwatch",
+    "plr",
     "ctf"
 };
 
@@ -4150,6 +4152,7 @@ static const ConfigMode g_iConfigModeTokenModes[] = {
     ConfigMode_CP,
     ConfigMode_KOTH,
     ConfigMode_Stopwatch,
+    ConfigMode_PayloadRace,
     ConfigMode_CTF
 };
 
@@ -4228,8 +4231,12 @@ ConfigMode GetMapMode(char[] name, int nameSize)
         case TF_GAMETYPE_ESCORT:
         {
             // Payload Race has two carts and is not played in stopwatch mode.
+            // Its configs are named plr, such as etf2l_9v9_plr.
             if (GameRules_GetProp("m_bMultipleTrains"))
-                return ConfigMode_Unknown;
+            {
+                strcopy(name, nameSize, "Payload Race");
+                return ConfigMode_PayloadRace;
+            }
 
             strcopy(name, nameSize, "Payload");
             return ConfigMode_Stopwatch;

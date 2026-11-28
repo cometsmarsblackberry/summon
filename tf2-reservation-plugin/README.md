@@ -133,7 +133,7 @@ executed with the native `exec` from the server console is not tracked.
 
 A config stays loaded when the map changes, so it can end up on a map of
 another game mode. When the current config is named for one mode (`5cp`,
-`3cp`, `koth`, `stopwatch`, or `ctf`) and the map plays another, Summon says so
+`3cp`, `koth`, `stopwatch`, `plr`, or `ctf`) and the map plays another, Summon says so
 in chat and names the config for the map's mode in the same league and format,
 if one exists:
 
@@ -147,9 +147,11 @@ after a config loads, and when a team first readies up. Each map and config
 pair is reported at most once after joining or loading and once at ready-up.
 Summon changes the config only with [Auto config](#auto-config) on. The map's mode comes from the game
 rules: Payload and Attack/Defend maps, where RED starts with every control
-point, count as `stopwatch`, and other control point maps as `5cp` or `3cp`.
-Nothing is reported for configs named for no mode, such as `etf2l_ultiduo`,
-for Payload Race and other modes without a config of their own, or for BBall,
+point, count as `stopwatch`, Payload Race maps as `plr`, and other control
+point maps as `5cp` or `3cp`. A Payload Race config on a Payload map matters
+most: its win limit counts checkpoints there, so the match can end before the
+last one. Nothing is reported for configs named for no mode, such as
+`etf2l_ultiduo`, for modes without a config of their own, or for BBall,
 Ultiduo, Ultitrio, and King of the Flag maps.
 
 ### Auto config
