@@ -517,6 +517,20 @@
         "config": "설정",
         "ends_at": "종료 시각",
         "did_you_know": "알고 계셨나요…",
-        "not_available": "이 예약은 현재 활성 상태가 아닙니다."
+        "not_available": "이 예약은 현재 활성 상태가 아닙니다.",
+        "commands_title": "명령어",
+        "commands_everyone": "모두",
+        "commands_owner": "예약 소유자",
+        "cmd_who": "예약 정보",
+        "cmd_pause": "게임 일시정지 (설정에서 허용하는 경우)",
+        "cmd_sdr": "Steam Datagram Relay로 다시 연결",
+        "cmd_admin": "소유자 메뉴",
+        "cmd_map": "맵 변경",
+        "cmd_config": "리그 설정 불러오기",
+        "cmd_restart": "경기 재시작",
+        "cmd_command": "서버 명령어 실행",
+        "cmd_end": "예약 조기 종료",
+        "cmd_cancel": "종료 카운트다운 중지",
+        "reserve_your_own": "{site}에서 나만의 서버를 예약하세요"
     }
 }

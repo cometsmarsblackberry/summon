@@ -517,6 +517,20 @@
         "config": "Configuración",
         "ends_at": "Termina a las",
         "did_you_know": "¿Sabías que…?",
-        "not_available": "Esta reserva no está activa actualmente."
+        "not_available": "Esta reserva no está activa actualmente.",
+        "commands_title": "Comandos",
+        "commands_everyone": "Todos",
+        "commands_owner": "Propietario de la reserva",
+        "cmd_who": "Información de la reserva",
+        "cmd_pause": "Pausa la partida, si la configuración lo permite",
+        "cmd_sdr": "Reconecta mediante Steam Datagram Relay",
+        "cmd_admin": "Menú del propietario",
+        "cmd_map": "Cambia el mapa",
+        "cmd_config": "Carga una configuración de liga",
+        "cmd_restart": "Reinicia la partida",
+        "cmd_command": "Ejecuta un comando del servidor",
+        "cmd_end": "Termina la reserva antes de tiempo",
+        "cmd_cancel": "Cancela la cuenta regresiva de fin",
+        "reserve_your_own": "Reserva tu propio servidor en {site}"
     }
 }

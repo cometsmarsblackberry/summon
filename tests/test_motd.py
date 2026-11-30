@@ -48,11 +48,12 @@ class MotdPageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
 
-    async def render(self) -> str:
+    async def render(self, locale: str = "en") -> str:
         request = Request({
             "type": "http", "method": "GET", "path": "/motd/motd-212",
-            "headers": [], "query_string": b"",
+            "headers": [(b"host", b"origin.internal:8000")], "query_string": b"",
         })
+        request.state.locale = locale
         async with self.session_maker() as db:
             response = await motd.motd_page(request, "motd-212", db)
         self.assertEqual(200, response.status_code)
@@ -78,8 +79,34 @@ class MotdPageTests(unittest.IsolatedAsyncioTestCase):
         # SourceTV demos record the MOTD URL and are public mid-reservation.
         html = await self.render()
 
-        for detail in ("join-secret", "stv-secret", "169.254.1.2", "203.0.113.9", "connect "):
+        for detail in ("join-secret", "stv-secret", "169.254.1.2", "203.0.113.9"):
             self.assertNotIn(detail, html)
+        # A connect command, not "Reconnect" in the !sdr description.
+        self.assertNotRegex(html, r"\bconnect ")
+
+    async def test_lists_commands_for_everyone_and_the_owner(self):
+        html = await self.render()
+
+        for command in ("!who", "!pause, !unpause", "!sdr", "!admin",
+                        "!map &lt;name&gt;", "!config [name]", "!restart",
+                        "!cmd &lt;command&gt;", "!end", "!cancel"):
+            self.assertIn(f'<td class="command">{command}</td>', html)
+        self.assertIn("Reservation owner", html)
+
+    async def test_names_the_site_from_base_url_not_the_host_header(self):
+        with patch.object(motd.get_settings(), "base_url", "https://reserve.example"):
+            html = await self.render()
+
+        self.assertIn("Reserve your own server at reserve.example", html)
+        self.assertNotIn("origin.internal", html)
+
+    async def test_commands_are_translated(self):
+        html = await self.render(locale="fi")
+
+        self.assertIn("Komennot", html)
+        self.assertIn("Varauksen omistaja", html)
+        self.assertIn("Varaa oma palvelin osoitteessa", html)
+        self.assertIn('<td class="command">!who</td>', html)
 
     async def test_owner_is_left_out_after_account_deletion(self):
         async with self.session_maker() as db:

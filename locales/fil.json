@@ -517,6 +517,20 @@
         "config": "Config",
         "ends_at": "Magtatapos sa",
         "did_you_know": "Alam mo ba…",
-        "not_available": "Hindi kasalukuyang aktibo ang reservation na ito."
+        "not_available": "Hindi kasalukuyang aktibo ang reservation na ito.",
+        "commands_title": "Mga command",
+        "commands_everyone": "Lahat",
+        "commands_owner": "May-ari ng reservation",
+        "cmd_who": "Impormasyon ng reservation",
+        "cmd_pause": "I-pause ang laro, kung pinapayagan ng config",
+        "cmd_sdr": "Muling kumonekta gamit ang Steam Datagram Relay",
+        "cmd_admin": "Menu ng may-ari",
+        "cmd_map": "Palitan ang mapa",
+        "cmd_config": "Mag-load ng config ng liga",
+        "cmd_restart": "I-restart ang match",
+        "cmd_command": "Magpatakbo ng server command",
+        "cmd_end": "Tapusin nang maaga ang reservation",
+        "cmd_cancel": "Ihinto ang countdown ng pagtatapos",
+        "reserve_your_own": "Magpareserba ng sariling server sa {site}"
     }
 }

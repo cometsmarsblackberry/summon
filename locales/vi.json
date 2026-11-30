@@ -517,6 +517,20 @@
         "config": "Cấu hình",
         "ends_at": "Kết thúc lúc",
         "did_you_know": "Bạn có biết…",
-        "not_available": "Đặt chỗ này hiện không hoạt động."
+        "not_available": "Đặt chỗ này hiện không hoạt động.",
+        "commands_title": "Lệnh",
+        "commands_everyone": "Mọi người",
+        "commands_owner": "Chủ đặt chỗ",
+        "cmd_who": "Thông tin đặt chỗ",
+        "cmd_pause": "Tạm dừng trận, nếu cấu hình cho phép",
+        "cmd_sdr": "Kết nối lại qua Steam Datagram Relay",
+        "cmd_admin": "Menu chủ sở hữu",
+        "cmd_map": "Đổi bản đồ",
+        "cmd_config": "Tải cấu hình giải đấu",
+        "cmd_restart": "Khởi động lại trận đấu",
+        "cmd_command": "Chạy lệnh máy chủ",
+        "cmd_end": "Kết thúc đặt chỗ sớm",
+        "cmd_cancel": "Dừng đếm ngược kết thúc",
+        "reserve_your_own": "Đặt máy chủ của riêng bạn tại {site}"
     }
 }

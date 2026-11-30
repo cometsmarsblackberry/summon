@@ -33,6 +33,14 @@
         .info-row { display: table; width: 100%; padding: 4px 0; }
         .info-label { display: table-cell; color: #64748b; }
         .info-value { display: table-cell; text-align: right; font-weight: 500; }
+        .commands-heading { font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+        .commands { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .commands th { padding: 10px 0 2px; text-align: left; font-size: 12px; font-weight: 600; color: #334155; }
+        .commands tr:first-child th { padding-top: 0; }
+        .commands td { padding: 2px 0; vertical-align: top; }
+        .commands .command { padding-right: 12px; white-space: nowrap; font-family: Consolas, "Courier New", monospace; font-weight: 600; color: #0f172a; }
+        .commands .description { color: #475569; }
+        .site { margin-top: 20px; font-size: 13px; color: #64748b; }
         .trivia { background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; padding: 16px; margin-top: 20px; }
         .trivia-heading { font-size: 11px; font-weight: 600; color: #0369a1; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; }
         .trivia-text { font-size: 13px; color: #0c4a6e; }
@@ -43,6 +51,11 @@
         .dark .info-label,
         .dark .not-found { color: #a1a1aa; }
         .dark .info-card { background: #18181b; border-color: #27272a; }
+        .dark .commands-heading { color: #a1a1aa; }
+        .dark .commands th { color: #e4e4e7; }
+        .dark .commands .command { color: #fafafa; }
+        .dark .commands .description,
+        .dark .site { color: #a1a1aa; }
         .dark .trivia { background: rgba(14, 165, 233, 0.12); border-color: rgba(56, 189, 248, 0.4); }
         .dark .trivia-heading { color: #7dd3fc; }
         .dark .trivia-text { color: #bae6fd; }
@@ -83,12 +96,49 @@
             </div>
         </div>
 
+        {#- Players with cl_disablehtmlmotd 1 get the text MOTD written by the
+            TF2 image's entrypoint.sh instead; keep both lists in step. -#}
+        {% set command_groups = [
+            (_('motd.commands_everyone'), [
+                ('!who', _('motd.cmd_who')),
+                ('!pause, !unpause', _('motd.cmd_pause')),
+                ('!sdr', _('motd.cmd_sdr')),
+            ]),
+            (_('motd.commands_owner'), [
+                ('!admin', _('motd.cmd_admin')),
+                ('!map <name>', _('motd.cmd_map')),
+                ('!config [name]', _('motd.cmd_config')),
+                ('!restart', _('motd.cmd_restart')),
+                ('!cmd <command>', _('motd.cmd_command')),
+                ('!end', _('motd.cmd_end')),
+                ('!cancel', _('motd.cmd_cancel')),
+            ]),
+        ] %}
+        <div class="info-card">
+            <p class="commands-heading">{{ _('motd.commands_title') }}</p>
+            <table class="commands">
+                {% for group, commands in command_groups %}
+                <tr><th colspan="2">{{ group }}</th></tr>
+                {% for command, description in commands %}
+                <tr>
+                    <td class="command">{{ command }}</td>
+                    <td class="description">{{ description }}</td>
+                </tr>
+                {% endfor %}
+                {% endfor %}
+            </table>
+        </div>
+
         {% if trivia %}
         <div class="trivia">
             <p class="trivia-heading">{{ _('motd.did_you_know') }}</p>
             <p class="trivia-text">{{ trivia }}</p>
         </div>
         {% endif %}
+
+        {#- Plain text: a link would open the whole site inside the small
+            in-game MOTD panel. -#}
+        <p class="site text-center">{{ _('motd.reserve_your_own', site=site_host) }}</p>
     </div>
 {% else %}
     <div class="not-found">

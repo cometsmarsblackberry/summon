@@ -1,6 +1,7 @@
 """MOTD (Message of the Day) page for in-game display."""
 
 import logging
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
@@ -9,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.database import get_db
 from app.models.instance import EnabledLocation
 from app.models.reservation import Reservation, ReservationStatus
@@ -72,6 +74,8 @@ async def motd_page(
             "reservation": reservation,
             "location_display": location_display,
             "trivia": trivia,
+            # The Host header names the origin behind the CDN, not the site.
+            "site_host": urlsplit(get_settings().base_url).netloc,
         },
     )
 

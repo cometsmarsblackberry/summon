@@ -517,6 +517,20 @@
         "config": "Config",
         "ends_at": "Ends at",
         "did_you_know": "Did you know\u2026",
-        "not_available": "This reservation is not currently active."
+        "not_available": "This reservation is not currently active.",
+        "commands_title": "Commands",
+        "commands_everyone": "Everyone",
+        "commands_owner": "Reservation owner",
+        "cmd_who": "Reservation info",
+        "cmd_pause": "Pause the game, if the config allows it",
+        "cmd_sdr": "Reconnect through Steam Datagram Relay",
+        "cmd_admin": "Owner menu",
+        "cmd_map": "Change the map",
+        "cmd_config": "Load a league config",
+        "cmd_restart": "Restart the match",
+        "cmd_command": "Run a server command",
+        "cmd_end": "End the reservation early",
+        "cmd_cancel": "Stop the end countdown",
+        "reserve_your_own": "Reserve your own server at {site}"
     }
 }

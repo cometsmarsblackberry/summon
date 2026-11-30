@@ -517,6 +517,20 @@
         "config": "Konfiguration",
         "ends_at": "Slutar",
         "did_you_know": "Visste du…",
-        "not_available": "Den här bokningen är inte aktiv just nu."
+        "not_available": "Den här bokningen är inte aktiv just nu.",
+        "commands_title": "Kommandon",
+        "commands_everyone": "Alla",
+        "commands_owner": "Bokningens ägare",
+        "cmd_who": "Bokningsinformation",
+        "cmd_pause": "Pausa spelet, om konfigurationen tillåter det",
+        "cmd_sdr": "Återanslut via Steam Datagram Relay",
+        "cmd_admin": "Ägarmeny",
+        "cmd_map": "Byt karta",
+        "cmd_config": "Ladda en ligakonfiguration",
+        "cmd_restart": "Starta om matchen",
+        "cmd_command": "Kör ett serverkommando",
+        "cmd_end": "Avsluta bokningen i förtid",
+        "cmd_cancel": "Stoppa nedräkningen till avslut",
+        "reserve_your_own": "Boka en egen server på {site}"
     }
 }

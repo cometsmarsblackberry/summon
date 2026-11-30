@@ -517,6 +517,20 @@
         "config": "Konfigurasi",
         "ends_at": "Berakhir pada",
         "did_you_know": "Tahukah anda…",
-        "not_available": "Tempahan ini tidak aktif pada masa ini."
+        "not_available": "Tempahan ini tidak aktif pada masa ini.",
+        "commands_title": "Arahan",
+        "commands_everyone": "Semua orang",
+        "commands_owner": "Pemilik tempahan",
+        "cmd_who": "Maklumat tempahan",
+        "cmd_pause": "Jeda permainan, jika konfigurasi membenarkannya",
+        "cmd_sdr": "Sambung semula melalui Steam Datagram Relay",
+        "cmd_admin": "Menu pemilik",
+        "cmd_map": "Tukar peta",
+        "cmd_config": "Muatkan konfigurasi liga",
+        "cmd_restart": "Mulakan semula perlawanan",
+        "cmd_command": "Jalankan arahan pelayan",
+        "cmd_end": "Tamatkan tempahan lebih awal",
+        "cmd_cancel": "Hentikan kiraan detik tamat",
+        "reserve_your_own": "Tempah pelayan anda sendiri di {site}"
     }
 }

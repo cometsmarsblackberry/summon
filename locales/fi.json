@@ -516,7 +516,21 @@
         "map": "Kartta",
         "config": "Asetus",
         "ends_at": "Päättyy",
-        "did_you_know": " tiesitkö…",
-        "not_available": "Tämä varaus ei ole tällä hetkellä aktiivinen."
+        "did_you_know": "Tiesitkö…",
+        "not_available": "Tämä varaus ei ole tällä hetkellä aktiivinen.",
+        "commands_title": "Komennot",
+        "commands_everyone": "Kaikki",
+        "commands_owner": "Varauksen omistaja",
+        "cmd_who": "Varauksen tiedot",
+        "cmd_pause": "Tauota peli, jos asetus sallii sen",
+        "cmd_sdr": "Yhdistä uudelleen Steam Datagram Relayn kautta",
+        "cmd_admin": "Omistajan valikko",
+        "cmd_map": "Vaihda kartta",
+        "cmd_config": "Lataa liigan asetus",
+        "cmd_restart": "Aloita ottelu alusta",
+        "cmd_command": "Suorita palvelinkomento",
+        "cmd_end": "Lopeta varaus etuajassa",
+        "cmd_cancel": "Pysäytä lopetuksen lähtölaskenta",
+        "reserve_your_own": "Varaa oma palvelin osoitteessa {site}"
     }
 }
