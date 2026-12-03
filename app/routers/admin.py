@@ -133,6 +133,36 @@ class UpdateProviderRequest(BaseModel):
     display_order: int | None = None
 
 
+_BOOTING_RESERVATION = {ReservationStatus.PENDING, ReservationStatus.PROVISIONING}
+_CANCELLED_RESERVATION = {
+    ReservationStatus.ENDED, ReservationStatus.CANCELLED, ReservationStatus.NO_SHOW,
+}
+
+
+def instance_state(instance: CloudInstance, reservation: Optional[Reservation]) -> str:
+    """What a cloud server is doing, from its pool flag and the reservation it serves.
+
+    CloudInstance.status can't answer this: it holds whatever the provider
+    reported at creation (Vultr "pending", Gcore "ACTIVE") until a live
+    reservation's server becomes ready, so it reads the same for a server
+    that is booting and one that finished booting after a cancel.
+    """
+    if instance.is_available:
+        return "warm"
+    if reservation is None:
+        return "unassigned"
+    if reservation.status in _BOOTING_RESERVATION:
+        return "booting"
+    if reservation.status == ReservationStatus.ACTIVE:
+        return "running"
+    if reservation.status in _CANCELLED_RESERVATION and reservation.started_at is None:
+        # Ended before its server was ready. The server keeps booting and
+        # joins the warm pool once ready, unless another reservation takes it.
+        return "booting_cancelled"
+    # The reservation is over; the server waits to be released or destroyed.
+    return "ended"
+
+
 @router.get("", response_class=HTMLResponse)
 async def admin_panel(
     request: Request,
@@ -250,21 +280,38 @@ async def admin_panel(
         if billing_end.tzinfo is None:
             billing_end = billing_end.replace(tzinfo=timezone.utc)
         return int((billing_end - now).total_seconds() / 60)
-    
-    instances_data = [
-        {
+
+    from app.routers.internal import get_boot_progress
+
+    held_ids = {inst.current_reservation_id for inst in instances if inst.current_reservation_id}
+    held_reservations = {
+        r.id: r
+        for r in (await db.execute(
+            select(Reservation).where(Reservation.id.in_(held_ids))
+        )).scalars()
+    } if held_ids else {}
+
+    def instance_data(inst):
+        reservation = held_reservations.get(inst.current_reservation_id)
+        state = instance_state(inst, reservation)
+        boot = get_boot_progress(inst.instance_id) if state.startswith("booting") else None
+        return {
             "id": inst.id,
             "instance_id": inst.instance_id,
             "location": inst.location,
             "ip_address": inst.ip_address,
             "status": inst.status,
+            "state": state,
+            "reservation_number": reservation.reservation_number if reservation else None,
+            "boot_stage": boot.get("stage") if boot else None,
+            "boot_percent": boot.get("progress") if boot else None,
             "is_available": inst.is_available,
             "billing_hour_ends_at": inst.billing_hour_ends_at.isoformat() if inst.billing_hour_ends_at else None,
             "minutes_until_billing": get_billing_minutes(inst.billing_hour_ends_at),
             "current_reservation_id": inst.current_reservation_id,
         }
-        for inst in instances
-    ]
+
+    instances_data = [instance_data(inst) for inst in instances]
     
     # Get maps and usage statistics
     maps_data = await _get_maps_data(db)

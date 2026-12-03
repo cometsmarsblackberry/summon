@@ -71,6 +71,23 @@
                 const res = await fetch('/admin/instances/' + id + '/destroy', { method: 'POST' });
                 if (res.ok) { this.instances = this.instances.filter(i => i.id !== id); }
             },
+            instanceLabel(inst) {
+                const labels = {
+                    warm: 'warm', booting: 'booting', booting_cancelled: 'booting, cancelled',
+                    running: 'running', ended: 'ended', unassigned: 'unassigned',
+                };
+                const label = labels[inst.state] || inst.state;
+                return inst.reservation_number ? label + ' #' + inst.reservation_number : label;
+            },
+            instanceBadgeClass(inst) {
+                return {
+                    warm: 'bg-purple-100 text-purple-800',
+                    booting: 'bg-blue-100 text-blue-800',
+                    booting_cancelled: 'bg-yellow-100 text-yellow-800',
+                    running: 'bg-green-100 text-green-800',
+                    ended: 'bg-slate-100 text-slate-700',
+                }[inst.state] || 'bg-red-100 text-red-800';
+            },
 
             /* ── Reservations ── */
             allReservations: _adminReservations,
@@ -770,9 +787,6 @@
                         <div class="flex-1 min-w-0">
                             <div class="flex items-center gap-2">
                                 <code class="text-xs text-slate-700 truncate" x-text="inst.instance_id"></code>
-                                <template x-if="inst.is_available">
-                                    <span class="px-1.5 py-0.5 text-xs bg-purple-100 text-purple-800 rounded">warm</span>
-                                </template>
                             </div>
                             <div class="text-xs text-slate-400">
                                 <span x-text="inst.location"></span> &bull;
@@ -780,12 +794,16 @@
                                 <template x-if="inst.minutes_until_billing">
                                     <span x-text="' &bull; ' + inst.minutes_until_billing + 'm left'"></span>
                                 </template>
+                                <template x-if="inst.boot_stage">
+                                    <span x-text="' &bull; ' + inst.boot_stage.replaceAll('_', ' ') + ' ' + inst.boot_percent + '%'"></span>
+                                </template>
                             </div>
                         </div>
                         <div class="flex items-center gap-2">
-                            <span class="px-2 py-0.5 text-xs rounded"
-                                :class="inst.status === 'active' ? 'bg-green-100 text-green-800' : 'bg-yellow-100 text-yellow-800'"
-                                x-text="inst.status"></span>
+                            <span class="px-2 py-0.5 text-xs rounded whitespace-nowrap"
+                                :class="instanceBadgeClass(inst)"
+                                :title="'Provider status: ' + inst.status"
+                                x-text="instanceLabel(inst)"></span>
                             <button @click="destroyInstance(inst.id)"
                                 class="px-2 py-1 text-xs bg-red-100 text-red-800 rounded hover:bg-red-200">Destroy</button>
                         </div>
