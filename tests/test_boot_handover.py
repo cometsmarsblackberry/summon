@@ -251,6 +251,24 @@ class BootHandoverTests(CloudInstanceTestCase):
         self.assertNotIn(OLD_AGENT_ID, internal.connected_agents)
         self.assertEqual(40, internal.get_boot_progress(instance.instance_id)["progress"])
 
+    async def test_server_ready_after_cancel_joins_the_warm_pool_as_active(self):
+        # Reservation 135 ended while its server was still booting.
+        async with self.sessions() as db:
+            (await db.get(CloudInstance, CLOUD_ID)).status = "pending"
+            await db.commit()
+
+        with patch.object(internal, "async_session_maker", self.sessions):
+            await internal.handle_server_ready(
+                OLD_AGENT_ID, {"sdr_ip": "169.254.1.1", "sdr_port": 27015},
+            )
+
+        async with self.sessions() as db:
+            instance = await db.get(CloudInstance, CLOUD_ID)
+            self.assertTrue(instance.is_available)
+            self.assertIsNone(instance.current_reservation_id)
+            self.assertEqual("active", instance.status)
+        self.agent.send_json.assert_awaited()
+
     async def test_ready_report_after_handover_does_not_release_the_server(self):
         lock = orchestrator.cloud_instance_lock(CLOUD_ID)
         await lock.acquire()

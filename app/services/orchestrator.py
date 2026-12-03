@@ -947,7 +947,10 @@ async def release_to_warm_pool(instance_id: str, db: AsyncSession) -> bool:
     else:
         logger.warning(f"Could not send stop to agent {agent_instance_id} (not connected?)")
 
-    # Mark as available
+    # Mark as available. A reservation cancelled during boot never went
+    # through the normal ready transition, so its instance can still say
+    # "pending" here even though its server came up.
+    instance.status = "active"
     instance.is_available = True
     instance.available_since = datetime.now(timezone.utc)
     instance.current_reservation_id = None
