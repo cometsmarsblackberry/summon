@@ -53,7 +53,7 @@ type serverSequence interface {
 	GetContainerID() string
 	GetConfig() *boot.ReservationConfig
 	ExecuteRCON(context.Context, string) (string, error)
-	ConfigureUploads(context.Context, bool, bool) error
+	ConfigureUploads(context.Context, bool, bool, *bool) error
 	StartRCONGateway(context.Context) error
 	StopRCONGateway()
 	CollectLogs(context.Context) (string, error)
@@ -991,7 +991,7 @@ func (c *Controller) configureUploads(slot *slotRuntime, command CommandEnvelope
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err := sequence.ConfigureUploads(ctx, command.LogsTF, command.DemosTF)
+	err := sequence.ConfigureUploads(ctx, command.LogsTF, command.DemosTF, command.MGELogs)
 	cancel()
 	event := c.baseEvent("server.progress", command)
 	event["stage"] = "uploads_configured"

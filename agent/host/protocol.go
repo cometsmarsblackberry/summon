@@ -40,6 +40,7 @@ type CommandEnvelope struct {
 	Command        string          `json:"command"`
 	LogsTF         bool            `json:"logs_tf"`
 	DemosTF        bool            `json:"demos_tf"`
+	MGELogs        *bool           `json:"mge_logs"`
 	Reason         string          `json:"reason"`
 }
 
@@ -79,6 +80,7 @@ type restartConfig struct {
 	ConfigFile          *string `json:"config_file"`
 	EnableLogsTFUpload  *bool   `json:"enable_logs_tf_upload"`
 	EnableDemosTFUpload *bool   `json:"enable_demos_tf_upload"`
+	EnableMGELogsUpload *bool   `json:"enable_mge_logs_upload"`
 }
 
 func mergeRestartConfig(config *boot.ReservationConfig, raw json.RawMessage) error {
@@ -109,6 +111,9 @@ func mergeRestartConfig(config *boot.ReservationConfig, raw json.RawMessage) err
 	}
 	if update.EnableDemosTFUpload != nil {
 		config.EnableDemosTFUpload = *update.EnableDemosTFUpload
+	}
+	if update.EnableMGELogsUpload != nil {
+		config.EnableMGELogsUpload = *update.EnableMGELogsUpload
 	}
 	return nil
 }

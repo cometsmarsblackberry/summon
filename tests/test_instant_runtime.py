@@ -584,11 +584,16 @@ class InstantRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await restart_reservation_runtime(reservation, db, {}))
                 self.assertTrue(await rcon_reservation_runtime(reservation, db, "status"))
                 self.assertTrue(await configure_uploads_runtime(
-                    reservation, db, logs_tf=True, demos_tf=False
+                    reservation, db, logs_tf=True, demos_tf=False, mge_logs=True
                 ))
                 stats = await get_runtime_stats(reservation, db)
 
             self.assertEqual(3, instant_send.await_count)
+            uploads_command = instant_send.await_args_list[2].args[1]
+            self.assertEqual(
+                (True, False, True),
+                (uploads_command["logs_tf"], uploads_command["demos_tf"], uploads_command["mge_logs"]),
+            )
             cloud_restart.assert_not_awaited()
             cloud_rcon.assert_not_awaited()
             cloud_uploads.assert_not_awaited()

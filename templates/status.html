@@ -1690,6 +1690,7 @@
                 settingsOpen: false,
                 logsEnabled: {{ reservation.enable_logs_tf_upload | tojson }},
                 demosEnabled: {{ reservation.enable_demos_tf_upload | tojson }},
+                mgeEnabled: {{ reservation.enable_mge_logs_upload | tojson }},
                 settingsSaving: false,
                 settingsMessage: '',
                 settingsError: '',
@@ -1720,13 +1721,20 @@
 
                 get logs() { return this.uploads.filter(u => u.type === 'log'); },
                 get demos() { return this.uploads.filter(u => u.type === 'demo'); },
+                get linkUploads() { return this.uploads.filter(u => u.type !== 'mge_log'); },
+                // One link per MGE duel, so there can be many; newest first.
+                get mgeDuels() { return this.uploads.filter(u => u.type === 'mge_log').reverse(); },
+                showAllDuels: false,
+                get visibleDuels() { return this.showAllDuels ? this.mgeDuels : this.mgeDuels.slice(0, 5); },
 
                 async toggleUploadSetting(kind) {
                     if (this.settingsSaving) return;
                     const previousLogs = this.logsEnabled;
                     const previousDemos = this.demosEnabled;
+                    const previousMge = this.mgeEnabled;
                     if (kind === 'logs') this.logsEnabled = !this.logsEnabled;
                     if (kind === 'demos') this.demosEnabled = !this.demosEnabled;
+                    if (kind === 'mge') this.mgeEnabled = !this.mgeEnabled;
                     this.settingsSaving = true;
                     this.settingsMessage = '';
                     this.settingsError = '';
@@ -1737,17 +1745,20 @@
                             body: JSON.stringify({
                                 enable_logs_tf_upload: this.logsEnabled,
                                 enable_demos_tf_upload: this.demosEnabled,
+                                enable_mge_logs_upload: this.mgeEnabled,
                             }),
                         });
                         const data = await resp.json();
                         if (!resp.ok) throw new Error(data.detail || '{{ _('status.upload_settings_failed') }}');
                         this.logsEnabled = data.enable_logs_tf_upload;
                         this.demosEnabled = data.enable_demos_tf_upload;
+                        this.mgeEnabled = data.enable_mge_logs_upload;
                         this.settingsMessage = '{{ _('status.upload_settings_saved') }}';
                         setTimeout(() => this.settingsMessage = '', 4000);
                     } catch (error) {
                         this.logsEnabled = previousLogs;
                         this.demosEnabled = previousDemos;
+                        this.mgeEnabled = previousMge;
                         this.settingsError = error.message || '{{ _('status.upload_settings_failed') }}';
                         setTimeout(() => this.settingsError = '', 5000);
                     }
@@ -1795,6 +1806,25 @@
                                 class="theme-toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0 transition-transform"></span>
                         </button>
                     </div>
+                    {% if mge_logs_enabled %}
+                    <div class="flex items-center justify-between">
+                        <span class="min-w-0 text-sm text-slate-700">
+                            <a href="{{ mge_logs_site_url }}" target="_blank" rel="noopener"
+                                class="inline-flex items-center gap-1 break-all hover:text-brand-500 hover:underline">{{ mge_logs_label }}<svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 shrink-0 text-slate-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                    <path d="M11 3a1 1 0 100 2h2.586l-6.293 6.293a1 1 0 101.414 1.414L15 6.414V9a1 1 0 102 0V4a1 1 0 00-1-1h-5z" />
+                                    <path d="M5 5a2 2 0 00-2 2v8a2 2 0 002 2h8a2 2 0 002-2v-3a1 1 0 10-2 0v3H5V7h3a1 1 0 000-2H5z" />
+                                </svg></a>
+                            <span class="text-xs text-slate-400">{{ _('status.mge_logs_hint') }}</span>
+                        </span>
+                        <button type="button" role="switch" :aria-checked="mgeEnabled"
+                            @click="toggleUploadSetting('mge')" :disabled="settingsSaving"
+                            :class="mgeEnabled ? 'bg-brand-600' : 'bg-slate-200'"
+                            class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors disabled:cursor-wait disabled:opacity-60">
+                            <span :class="mgeEnabled ? 'translate-x-4' : 'translate-x-0'"
+                                class="theme-toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0 transition-transform"></span>
+                        </button>
+                    </div>
+                    {% endif %}
                 </div>
                 <p class="mt-2 text-xs text-slate-400">{{ _('status.upload_settings_hint') }}</p>
                 </div>
@@ -1803,7 +1833,7 @@
             <div x-show="uploads.length > 0" :class="status === 'active' ? 'mt-5 pt-5 border-t border-slate-200' : ''">
                 <h2 class="text-sm font-medium text-slate-500 uppercase tracking-wide mb-3">{{ _('status.uploads') }}</h2>
                 <div class="space-y-2">
-                    <template x-for="upload in uploads" :key="upload.type + upload.external_id">
+                    <template x-for="upload in linkUploads" :key="upload.type + upload.external_id">
                         <div class="flex items-center justify-between text-sm">
                             <a :href="upload.url" :title="upload.url" target="_blank" rel="noopener"
                                 class="{{ 'text-brand-400 hover:text-brand-300 hover:underline flex items-center gap-1.5' if is_ended else 'flex w-full min-w-0 items-center gap-1.5 text-brand-400 hover:text-brand-300 hover:underline' }}">
@@ -1817,6 +1847,31 @@
                             </a>
                         </div>
                     </template>
+                </div>
+                <div x-show="mgeDuels.length > 0" :class="linkUploads.length > 0 ? 'mt-4' : ''">
+                    <h3 class="text-xs font-medium text-slate-500 mb-2">
+                        {{ _('status.mge_duels') }} <span class="text-slate-400" x-text="'(' + mgeDuels.length + ')'"></span>
+                    </h3>
+                    <div class="space-y-2">
+                        <template x-for="upload in visibleDuels" :key="upload.type + upload.external_id">
+                            <div class="flex items-center justify-between text-sm">
+                                <a :href="upload.url" :title="upload.url" target="_blank" rel="noopener"
+                                    class="flex w-full min-w-0 items-center gap-1.5 text-brand-400 hover:text-brand-300 hover:underline">
+                                    <span class="inline-flex shrink-0 px-1.5 py-0.5 text-xs font-medium rounded bg-amber-100 text-amber-700">MGE</span>
+                                    <span class="min-w-0 flex-1 truncate" x-text="upload.title || upload.url"></span>
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                                        <path d="M11 3a1 1 0 100 2h2.586l-6.293 6.293a1 1 0 101.414 1.414L15 6.414V9a1 1 0 102 0V4a1 1 0 00-1-1h-5z" />
+                                        <path d="M5 5a2 2 0 00-2 2v8a2 2 0 002 2h8a2 2 0 002-2v-3a1 1 0 10-2 0v3H5V7h3a1 1 0 000-2H5z" />
+                                    </svg>
+                                </a>
+                            </div>
+                        </template>
+                    </div>
+                    <button type="button" x-show="mgeDuels.length > 5" @click="showAllDuels = !showAllDuels"
+                        class="mt-2 text-xs font-medium text-slate-500 hover:text-slate-700"
+                        x-text="showAllDuels
+                            ? {{ _('status.mge_duels_show_fewer') | tojson | forceescape }}
+                            : {{ _('status.mge_duels_show_all') | tojson | forceescape }}.replace('{count}', mgeDuels.length)"></button>
                 </div>
             </div>
         </div>

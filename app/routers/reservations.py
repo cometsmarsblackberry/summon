@@ -103,6 +103,7 @@ class CreateReservationRequest(BaseModel):
     )
     enable_logs_tf_upload: bool = Field(True, description="Upload match logs to logs.tf")
     enable_demos_tf_upload: bool = Field(True, description="Upload SourceTV demos to demos.tf")
+    enable_mge_logs_upload: bool = Field(True, description="Upload MGE duel logs to the MGE log site")
     captcha_token: str | None = Field(None, description="hCaptcha response token")
 
 
@@ -144,6 +145,7 @@ class ReservationResponse(BaseModel):
     owner_rcon_password: Optional[str] = None
     enable_logs_tf_upload: bool = True
     enable_demos_tf_upload: bool = True
+    enable_mge_logs_upload: bool = True
     ip_address: Optional[str] = None
     direct_ip: Optional[str] = None
     direct_port: Optional[int] = None
@@ -188,6 +190,7 @@ def reservation_to_response(
         enable_rcon=bool(getattr(reservation, "enable_rcon", False)),
         enable_logs_tf_upload=reservation.enable_logs_tf_upload,
         enable_demos_tf_upload=reservation.enable_demos_tf_upload,
+        enable_mge_logs_upload=bool(getattr(reservation, "enable_mge_logs_upload", True)),
         failure_reason=public_failure_reason(
             reservation.status,
             reservation.provision_attempts,
@@ -484,6 +487,7 @@ async def create_reservation_endpoint(
             auto_config_league=config_league,
             enable_logs_tf_upload=request.enable_logs_tf_upload,
             enable_demos_tf_upload=request.enable_demos_tf_upload,
+            enable_mge_logs_upload=request.enable_mge_logs_upload,
             db=db,
             commit=False,
         )
@@ -987,6 +991,7 @@ async def restart_reservation_endpoint(
         "config_file": startup_config_file(reservation),
         "enable_logs_tf_upload": reservation.enable_logs_tf_upload,
         "enable_demos_tf_upload": reservation.enable_demos_tf_upload,
+        "enable_mge_logs_upload": reservation.enable_mge_logs_upload,
     }):
         raise HTTPException(status_code=503, detail=t("errors.agent_not_connected"))
     reservation.password = password
@@ -1147,6 +1152,8 @@ async def change_level(
 class UploadSettingsRequest(BaseModel):
     enable_logs_tf_upload: bool
     enable_demos_tf_upload: bool
+    # Optional so a page loaded before this setting existed keeps working.
+    enable_mge_logs_upload: bool | None = None
 
 
 @router.patch("/{reservation_id}/upload-settings")
@@ -1156,7 +1163,7 @@ async def update_upload_settings(
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Update logs.tf and demos.tf uploads on a running reservation."""
+    """Update logs.tf, demos.tf and MGE duel log uploads on a running reservation."""
     reservation = await get_reservation_by_id(reservation_id, db)
     if not reservation:
         raise HTTPException(status_code=404, detail=t("errors.reservation_not_found"))
@@ -1166,22 +1173,30 @@ async def update_upload_settings(
     if reservation.status != ReservationStatus.ACTIVE:
         raise HTTPException(status_code=400, detail=t("errors.server_not_active"))
 
+    mge_logs = (
+        reservation.enable_mge_logs_upload
+        if body.enable_mge_logs_upload is None
+        else body.enable_mge_logs_upload
+    )
     if not await configure_uploads_runtime(
         reservation,
         db,
         logs_tf=body.enable_logs_tf_upload,
         demos_tf=body.enable_demos_tf_upload,
+        mge_logs=mge_logs,
     ):
         raise HTTPException(status_code=503, detail=t("errors.agent_not_connected"))
 
     reservation.enable_logs_tf_upload = body.enable_logs_tf_upload
     reservation.enable_demos_tf_upload = body.enable_demos_tf_upload
+    reservation.enable_mge_logs_upload = mge_logs
     await db.commit()
 
     return {
         "message": t("status.upload_settings_saved"),
         "enable_logs_tf_upload": reservation.enable_logs_tf_upload,
         "enable_demos_tf_upload": reservation.enable_demos_tf_upload,
+        "enable_mge_logs_upload": reservation.enable_mge_logs_upload,
     }
 
 
@@ -1208,7 +1223,7 @@ async def get_reservation_uploads(
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get logs.tf and demos.tf upload links for a reservation."""
+    """Get logs.tf, demos.tf and MGE duel log links for a reservation."""
     reservation = await get_reservation_by_id(reservation_id, db)
     if not reservation:
         raise HTTPException(status_code=404, detail=t("errors.reservation_not_found"))
@@ -1230,6 +1245,7 @@ async def get_reservation_uploads(
                 "type": link.type.value,
                 "external_id": link.external_id,
                 "url": link.url,
+                "title": link.title,
                 "created_at": link.created_at.isoformat() if link.created_at else None,
             }
             for link in links

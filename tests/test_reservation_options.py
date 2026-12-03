@@ -92,6 +92,7 @@ class ActiveUploadSettingsTests(unittest.IsolatedAsyncioTestCase):
             instance_id="cloud-record-id",
             enable_logs_tf_upload=True,
             enable_demos_tf_upload=True,
+            enable_mge_logs_upload=True,
         )
         cloud_instance = SimpleNamespace(instance_id="agent-id", current_reservation_id=9)
         result = SimpleNamespace(scalar_one_or_none=lambda: cloud_instance)
@@ -118,10 +119,12 @@ class ActiveUploadSettingsTests(unittest.IsolatedAsyncioTestCase):
                 db=db,
             )
 
+        # A request without the MGE setting keeps the reservation's current one.
         send_settings.assert_awaited_once_with(
             "agent-id",
             logs_tf=False,
             demos_tf=True,
+            mge_logs=True,
         )
         self.assertFalse(reservation.enable_logs_tf_upload)
         self.assertTrue(reservation.enable_demos_tf_upload)
@@ -172,6 +175,7 @@ class RestartRotatesMotdLinkTests(unittest.IsolatedAsyncioTestCase):
             config_file=None,
             enable_logs_tf_upload=True,
             enable_demos_tf_upload=True,
+            enable_mge_logs_upload=False,
             empty_since=None,
         )
 
@@ -193,6 +197,10 @@ class RestartRotatesMotdLinkTests(unittest.IsolatedAsyncioTestCase):
             except HTTPException as exc:
                 self.assertEqual(503, exc.status_code)
         return restart.await_args.args[2]
+
+    async def test_restart_keeps_the_mge_logs_setting(self):
+        config = await self._restart(self._reservation(), accepted=True)
+        self.assertFalse(config["enable_mge_logs_upload"])
 
     async def test_restart_moves_the_motd_page_to_a_new_link(self):
         reservation = self._reservation()

@@ -477,6 +477,7 @@ func handleContainerRestart(msg json.RawMessage, client *websocket.Client) {
 			ConfigFile          *string `json:"config_file"`
 			EnableLogsTFUpload  *bool   `json:"enable_logs_tf_upload"`
 			EnableDemosTFUpload *bool   `json:"enable_demos_tf_upload"`
+			EnableMGELogsUpload *bool   `json:"enable_mge_logs_upload"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(msg, &restartMsg); err == nil && restartMsg.Config != nil {
@@ -501,6 +502,9 @@ func handleContainerRestart(msg json.RawMessage, client *websocket.Client) {
 		if restartMsg.Config.EnableDemosTFUpload != nil {
 			cfg.EnableDemosTFUpload = *restartMsg.Config.EnableDemosTFUpload
 		}
+		if restartMsg.Config.EnableMGELogsUpload != nil {
+			cfg.EnableMGELogsUpload = *restartMsg.Config.EnableMGELogsUpload
+		}
 		log.Println("Applied updated reservation settings from restart config")
 	}
 
@@ -522,8 +526,9 @@ func handleUploadSettings(msg json.RawMessage) {
 	}
 
 	var settingsMsg struct {
-		LogsTF  bool `json:"logs_tf"`
-		DemosTF bool `json:"demos_tf"`
+		LogsTF  bool  `json:"logs_tf"`
+		DemosTF bool  `json:"demos_tf"`
+		MGELogs *bool `json:"mge_logs"`
 	}
 	if err := json.Unmarshal(msg, &settingsMsg); err != nil {
 		log.Printf("Failed to parse upload settings: %v", err)
@@ -532,7 +537,7 @@ func handleUploadSettings(msg json.RawMessage) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := bootSeq.ConfigureUploads(ctx, settingsMsg.LogsTF, settingsMsg.DemosTF); err != nil {
+	if err := bootSeq.ConfigureUploads(ctx, settingsMsg.LogsTF, settingsMsg.DemosTF, settingsMsg.MGELogs); err != nil {
 		log.Printf("Failed to configure external uploads: %v", err)
 		return
 	}

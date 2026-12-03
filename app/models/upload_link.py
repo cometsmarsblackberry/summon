@@ -1,4 +1,4 @@
-"""Upload link model for logs.tf and demos.tf uploads."""
+"""Upload link model for logs.tf, demos.tf and MGE duel log uploads."""
 
 import enum
 from datetime import datetime
@@ -12,6 +12,7 @@ class UploadType(enum.Enum):
     """Type of upload."""
     LOG = "log"
     DEMO = "demo"
+    MGE_LOG = "mge_log"
 
 
 class UploadLink(Base):
@@ -28,6 +29,8 @@ class UploadLink(Base):
     )
     external_id: Mapped[str] = mapped_column(String(64), nullable=False)
     url: Mapped[str] = mapped_column(String(256), nullable=False)
+    # Short description from the log site, e.g. "Alice 20–15 Bob · Badlands Middle".
+    title: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )

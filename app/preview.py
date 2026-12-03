@@ -319,6 +319,7 @@ async def _seed_active_reservation(db: AsyncSession, user: User) -> Reservation:
             config_file="etf2l_6v6_5cp",
             enable_logs_tf_upload=True,
             enable_demos_tf_upload=True,
+            enable_mge_logs_upload=True,
             db=db,
         )
 

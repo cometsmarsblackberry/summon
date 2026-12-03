@@ -959,18 +959,19 @@ async def configure_uploads_runtime(
     *,
     logs_tf: bool,
     demos_tf: bool,
+    mge_logs: bool,
 ) -> bool:
     if is_instant_reservation(reservation):
         return await _send_instant_control(
             "server.uploads.configure", reservation, db,
-            logs_tf=logs_tf, demos_tf=demos_tf,
+            logs_tf=logs_tf, demos_tf=demos_tf, mge_logs=mge_logs,
         )
     cloud = await _get_cloud_instance(reservation, db)
     if cloud is None:
         return False
     from app.routers.internal import send_upload_settings
     return await send_upload_settings(
-        cloud.instance_id, logs_tf=logs_tf, demos_tf=demos_tf
+        cloud.instance_id, logs_tf=logs_tf, demos_tf=demos_tf, mge_logs=mge_logs
     )
 
 

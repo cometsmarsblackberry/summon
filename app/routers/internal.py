@@ -19,6 +19,7 @@ from app.models.reservation import EndReason, Reservation, ReservationStatus
 from app.models.instance import CloudInstance
 from app.models.instant import InstantAssignment, InstantHost, InstantSlot
 from app.utils.upload_links import is_allowed_upload_url
+from app.services.mge_logs import fetch_duel_title, mge_log_url, parse_mge_log_url
 from app.utils.maps import is_valid_map_name
 from app.services.competitive_configs import reservation_auto_config_league
 from app.services import server_liveness
@@ -1721,12 +1722,15 @@ async def send_correlated_instant_rcon(
             future.cancel()
 
 
-async def send_upload_settings(instance_id: str, *, logs_tf: bool, demos_tf: bool) -> bool:
+async def send_upload_settings(
+    instance_id: str, *, logs_tf: bool, demos_tf: bool, mge_logs: bool
+) -> bool:
     """Tell an agent to update external match upload settings."""
     return await send_to_agent(instance_id, {
         "type": "uploads.configure",
         "logs_tf": logs_tf,
         "demos_tf": demos_tf,
+        "mge_logs": mge_logs,
     })
 
 
@@ -1879,7 +1883,7 @@ async def end_reservation_from_plugin(
 
 class UploadLinkRequest(BaseModel):
     """Request body for upload link from plugin."""
-    type: str  # "log" or "demo"
+    type: str  # "log", "demo" or "mge_log"
     external_id: str
     url: str
 
@@ -1896,20 +1900,31 @@ async def report_upload_link(
     x_api_key: str = Header(..., alias="X-API-Key"),
 ):
     """
-    Report a logs.tf or demos.tf upload for a reservation.
+    Report a logs.tf, demos.tf or MGE duel log upload for a reservation.
     Called by SourceMod plugin when a log or demo is uploaded.
     """
     if not await validate_reservation_api_key(reservation_number, x_api_key):
         raise HTTPException(status_code=403, detail="Invalid API key")
 
-    if body.type not in ("log", "demo"):
-        raise HTTPException(status_code=400, detail="Type must be 'log' or 'demo'")
+    if body.type not in ("log", "demo", "mge_log"):
+        raise HTTPException(status_code=400, detail="Type must be 'log', 'demo' or 'mge_log'")
 
     external_id = body.external_id.strip()
     url = body.url.strip()
 
     if not external_id or not url:
         raise HTTPException(status_code=400, detail="external_id and url are required")
+    if len(external_id) > 64:
+        raise HTTPException(status_code=400, detail="external_id is too long")
+
+    # MGE duel links must point at the configured MGE log site. They are
+    # stored in the site's canonical form.
+    mge_log_id = None
+    if body.type == "mge_log":
+        mge_log_id = parse_mge_log_url(url)
+        if mge_log_id is None:
+            raise HTTPException(status_code=400, detail="Invalid MGE log URL")
+        url = mge_log_url(mge_log_id)
 
     # Accept only canonical HTTPS upload links so attacker-controlled schemes
     # cannot be smuggled through the hostname check.
@@ -1929,11 +1944,11 @@ async def report_upload_link(
         if not reservation:
             raise HTTPException(status_code=404, detail="Reservation not found")
 
-        upload_enabled = (
-            reservation.enable_logs_tf_upload
-            if body.type == "log"
-            else reservation.enable_demos_tf_upload
-        )
+        upload_enabled = {
+            "log": reservation.enable_logs_tf_upload,
+            "demo": reservation.enable_demos_tf_upload,
+            "mge_log": reservation.enable_mge_logs_upload,
+        }[body.type]
         if not upload_enabled:
             logger.info(
                 "Ignoring disabled %s upload callback for reservation #%s",
@@ -1953,11 +1968,14 @@ async def report_upload_link(
         if existing.scalar_one_or_none():
             return UploadLinkResponse(success=True)
 
+        title = await fetch_duel_title(mge_log_id) if mge_log_id is not None else None
+
         upload_link = UploadLink(
             reservation_id=reservation.id,
             type=UploadType(body.type),
             external_id=external_id,
             url=url,
+            title=title,
         )
         db.add(upload_link)
         await db.commit()

@@ -520,6 +520,9 @@ type ContainerConfig struct {
 	LogSecret         string
 	DemosTFAPIKey     string
 	LogsTFAPIKey      string
+	MGELogsEnabled    bool
+	MGELogsUploadURL  string
+	MGELogsAPIKey     string
 	MOTDURL           string
 	// Server settings from config
 	FastDLURL      string
@@ -624,6 +627,9 @@ func BuildRunArgs(cfg ContainerConfig) []string {
 		"-e", fmt.Sprintf("SUMMON_START_MAP=%s", startMap),
 		"-e", fmt.Sprintf("DEMOS_TF_APIKEY=%s", cfg.DemosTFAPIKey),
 		"-e", fmt.Sprintf("LOGS_TF_APIKEY=%s", cfg.LogsTFAPIKey),
+		"-e", fmt.Sprintf("MGE_LOGS_ENABLED=%s", mgeLogsEnabledEnv(cfg.MGELogsEnabled)),
+		"-e", fmt.Sprintf("MGE_LOGS_UPLOAD_URL=%s", cfg.MGELogsUploadURL),
+		"-e", fmt.Sprintf("MGE_LOGS_APIKEY=%s", cfg.MGELogsAPIKey),
 		"-e", fmt.Sprintf("MOTD_URL=%s", cfg.MOTDURL),
 	)
 	labelKeys := make([]string, 0, len(cfg.Labels))
@@ -945,4 +951,11 @@ func (c *Client) ExecPipe(containerID string, cmd []string) (io.ReadWriteCloser,
 		return nil, fmt.Errorf("podman exec: %w", err)
 	}
 	return &execPipe{cmd: execCmd, cancel: cancel, stdin: stdin, stdout: stdout}, nil
+}
+
+func mgeLogsEnabledEnv(enabled bool) string {
+	if enabled {
+		return "1"
+	}
+	return "0"
 }

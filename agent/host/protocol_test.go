@@ -36,3 +36,19 @@ func TestMergeRestartConfigAppliesRotatedSecretsAndMOTDURL(t *testing.T) {
 		t.Fatalf("ConfigFile = %q, fields absent from the update must be kept", config.ConfigFile)
 	}
 }
+
+func TestMergeRestartConfigAppliesMGELogsSettingOnlyWhenSent(t *testing.T) {
+	config := boot.ReservationConfig{EnableMGELogsUpload: true}
+	if err := mergeRestartConfig(&config, json.RawMessage(`{"password": "p"}`)); err != nil {
+		t.Fatalf("mergeRestartConfig: %v", err)
+	}
+	if !config.EnableMGELogsUpload {
+		t.Fatal("an update without enable_mge_logs_upload must keep the setting")
+	}
+	if err := mergeRestartConfig(&config, json.RawMessage(`{"enable_mge_logs_upload": false}`)); err != nil {
+		t.Fatalf("mergeRestartConfig: %v", err)
+	}
+	if config.EnableMGELogsUpload {
+		t.Fatal("enable_mge_logs_upload false was not applied")
+	}
+}

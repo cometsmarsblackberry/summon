@@ -306,6 +306,7 @@
     enableDirectConnect: false,
     enableLogsTFUpload: true,
     enableDemosTFUpload: true,
+    enableMGELogsUpload: true,
     submitting: false,
     error: null,
     captchaRequired: false,
@@ -439,6 +440,7 @@
                 enable_direct_connect: this.enableDirectConnect,
                 enable_logs_tf_upload: this.enableLogsTFUpload,
                 enable_demos_tf_upload: this.enableDemosTFUpload,
+                enable_mge_logs_upload: this.enableMGELogsUpload,
             }));
         } catch {}
     },
@@ -458,6 +460,7 @@
         this.enableDirectConnect = !!draft.enable_direct_connect;
         this.enableLogsTFUpload = draft.enable_logs_tf_upload !== false;
         this.enableDemosTFUpload = draft.enable_demos_tf_upload !== false;
+        this.enableMGELogsUpload = draft.enable_mge_logs_upload !== false;
     },
     async openModal(code, loc) {
         if (!loc.enabled || !loc.reservable) return;
@@ -465,6 +468,7 @@
         this.enableDirectConnect = !loc.recommended;
         this.enableLogsTFUpload = true;
         this.enableDemosTFUpload = true;
+        this.enableMGELogsUpload = true;
         this.mapMenuOpen = false;
         this.mapSearch = '';
         this.configMenuOpen = false;
@@ -510,6 +514,7 @@
                 enable_direct_connect: this.enableDirectConnect && this.directConnectAvailable,
                 enable_logs_tf_upload: this.enableLogsTFUpload,
                 enable_demos_tf_upload: this.enableDemosTFUpload,
+                enable_mge_logs_upload: this.enableMGELogsUpload,
             };
             if (this.captchaToken) body.captcha_token = this.captchaToken;
             const resp = await fetch('/api/reservations', {
@@ -904,9 +909,9 @@
                             class="theme-toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0 transition-transform"></span>
                     </button>
                 </div>
-                <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-col gap-1">
                     <span id="reservation-upload-label" class="text-sm text-slate-700">{{ _('home.automatic_uploads') }}</span>
-                    <div role="group" aria-labelledby="reservation-upload-label" class="flex shrink-0 items-center gap-3">
+                    <div role="group" aria-labelledby="reservation-upload-label" class="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <label class="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
                             <input type="checkbox" x-model="enableLogsTFUpload"
                                 class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500">
@@ -917,6 +922,26 @@
                                 class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500">
                             <span>demos.tf</span>
                         </label>
+                        {% if mge_logs_enabled %}
+                        {# Named after the site, with the game modes it gets uploads for, and a
+                           link beside the label (not in it) so clicking the name still ticks the box. #}
+                        <span class="flex min-w-0 items-center gap-0.5">
+                            <label class="flex min-w-0 cursor-pointer items-center gap-1.5 text-xs text-slate-600" title="{{ _('status.mge_logs_hint') }}">
+                                <input type="checkbox" x-model="enableMGELogsUpload"
+                                    class="h-4 w-4 shrink-0 rounded border-slate-300 text-brand-600 focus:ring-brand-500">
+                                <span class="min-w-0 break-words">{{ mge_logs_label }} <span class="text-slate-400">(MGE)</span></span>
+                            </label>
+                            <a href="{{ mge_logs_site_url }}" target="_blank" rel="noopener"
+                                title="{{ _('home.visit_site', site=mge_logs_label) }}"
+                                aria-label="{{ _('home.visit_site', site=mge_logs_label) }}"
+                                class="inline-flex shrink-0 rounded p-1 text-slate-400 hover:text-brand-500">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                    <path d="M11 3a1 1 0 100 2h2.586l-6.293 6.293a1 1 0 101.414 1.414L15 6.414V9a1 1 0 102 0V4a1 1 0 00-1-1h-5z" />
+                                    <path d="M5 5a2 2 0 00-2 2v8a2 2 0 002 2h8a2 2 0 002-2v-3a1 1 0 10-2 0v3H5V7h3a1 1 0 000-2H5z" />
+                                </svg>
+                            </a>
+                        </span>
+                        {% endif %}
                     </div>
                 </div>
                 <p class="text-xs text-slate-400">{{ _('home.reservation_duration', max_hours=reservation_settings.max_duration_hours, auto_end_minutes=reservation_settings.auto_end_minutes) }}

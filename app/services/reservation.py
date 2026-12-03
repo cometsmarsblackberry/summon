@@ -39,6 +39,7 @@ async def create_reservation(
     auto_config_league: str | None = None,
     enable_logs_tf_upload: bool = True,
     enable_demos_tf_upload: bool = True,
+    enable_mge_logs_upload: bool = True,
     commit: bool = True,
 ) -> Reservation:
     """Create a new reservation.
@@ -96,6 +97,7 @@ async def create_reservation(
         owner_rcon_password=generate_password(12) if enable_direct_connect else None,
         enable_logs_tf_upload=enable_logs_tf_upload,
         enable_demos_tf_upload=enable_demos_tf_upload,
+        enable_mge_logs_upload=enable_mge_logs_upload,
         motd_token=generate_motd_token(),
         logsecret=generate_logsecret(32),
         plugin_api_key=generate_logsecret(32),

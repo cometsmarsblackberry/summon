@@ -116,6 +116,8 @@ class Reservation(Base):
     owner_rcon_password: Mapped[str | None] = mapped_column(String(32), nullable=True)
     enable_logs_tf_upload: Mapped[bool] = mapped_column(Boolean, default=True)
     enable_demos_tf_upload: Mapped[bool] = mapped_column(Boolean, default=True)
+    # MGE duel logs, uploaded to the site set by MGE_LOGS_URL.
+    enable_mge_logs_upload: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # Per-reservation API key for plugin→backend communication
     plugin_api_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")

@@ -212,3 +212,26 @@ func TestBuildRunArgsNormalizesFastDLMapDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRunArgsPassesMGELogsSettings(t *testing.T) {
+	args := BuildRunArgs(ContainerConfig{
+		Image:            "tf2",
+		MGELogsEnabled:   true,
+		MGELogsUploadURL: "https://logs.example.test/api/v1/logs/upload",
+		MGELogsAPIKey:    "mge-key",
+	})
+	for _, env := range []string{
+		"MGE_LOGS_ENABLED=1",
+		"MGE_LOGS_UPLOAD_URL=https://logs.example.test/api/v1/logs/upload",
+		"MGE_LOGS_APIKEY=mge-key",
+	} {
+		if !slices.Contains(args, env) {
+			t.Fatalf("missing %q in %v", env, args)
+		}
+	}
+
+	// The image records duels unless told otherwise, so off must be explicit.
+	if !slices.Contains(BuildRunArgs(ContainerConfig{Image: "tf2"}), "MGE_LOGS_ENABLED=0") {
+		t.Fatal("disabled MGE logs must pass MGE_LOGS_ENABLED=0")
+	}
+}

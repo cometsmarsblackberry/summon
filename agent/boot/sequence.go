@@ -89,8 +89,11 @@ type ReservationConfig struct {
 	ContainerImage      string `json:"container_image"`
 	DemosTFAPIKey       string `json:"demos_tf_apikey"`
 	LogsTFAPIKey        string `json:"logs_tf_apikey"`
+	MGELogsUploadURL    string `json:"mge_logs_upload_url"`
+	MGELogsAPIKey       string `json:"mge_logs_apikey"`
 	EnableLogsTFUpload  bool   `json:"enable_logs_tf_upload"`
 	EnableDemosTFUpload bool   `json:"enable_demos_tf_upload"`
+	EnableMGELogsUpload bool   `json:"enable_mge_logs_upload"`
 	MOTDURL             string `json:"motd_url"`
 	EnableDirectConnect bool   `json:"enable_direct_connect"`
 	// EnableRCON starts the RCON gateway for the reservation owner's remote
@@ -507,6 +510,9 @@ func (s *Sequence) Run() error {
 			LogSecret:         s.config.LogSecret,
 			DemosTFAPIKey:     enabledAPIKey(s.config.EnableDemosTFUpload, s.config.DemosTFAPIKey),
 			LogsTFAPIKey:      enabledAPIKey(s.config.EnableLogsTFUpload, s.config.LogsTFAPIKey),
+			MGELogsEnabled:    mgeLogsEnabled(s.config, s.config.EnableMGELogsUpload),
+			MGELogsUploadURL:  s.config.MGELogsUploadURL,
+			MGELogsAPIKey:     enabledAPIKey(s.config.EnableMGELogsUpload, s.config.MGELogsAPIKey),
 			MOTDURL:           s.config.MOTDURL,
 			FastDLURL:         s.config.ServerSettings.FastDLURL,
 			HostnameFormat:    s.config.ServerSettings.HostnameFormat,
@@ -668,6 +674,9 @@ func (s *Sequence) RunReconfigureContext(ctx context.Context) error {
 			LogSecret:         s.config.LogSecret,
 			DemosTFAPIKey:     enabledAPIKey(s.config.EnableDemosTFUpload, s.config.DemosTFAPIKey),
 			LogsTFAPIKey:      enabledAPIKey(s.config.EnableLogsTFUpload, s.config.LogsTFAPIKey),
+			MGELogsEnabled:    mgeLogsEnabled(s.config, s.config.EnableMGELogsUpload),
+			MGELogsUploadURL:  s.config.MGELogsUploadURL,
+			MGELogsAPIKey:     enabledAPIKey(s.config.EnableMGELogsUpload, s.config.MGELogsAPIKey),
 			MOTDURL:           s.config.MOTDURL,
 			FastDLURL:         s.config.ServerSettings.FastDLURL,
 			HostnameFormat:    s.config.ServerSettings.HostnameFormat,
@@ -786,18 +795,23 @@ func enabledAPIKey(enabled bool, apiKey string) string {
 	return apiKey
 }
 
-// ConfigureUploads updates logs.tf and demos.tf without restarting the server.
+// ConfigureUploads updates logs.tf, demos.tf and MGE duel log uploads without
+// restarting the server. A nil mgeLogs keeps the current MGE setting, for
+// backends that do not send it.
 //
 // The API keys go into a config file that is executed, not onto an RCON
 // command line: SRCDS writes every RCON command to its log, and a log
 // receiver that a remote tool added would get a copy.
-func (s *Sequence) ConfigureUploads(ctx context.Context, logsTF, demosTF bool) error {
+func (s *Sequence) ConfigureUploads(ctx context.Context, logsTF, demosTF bool, mgeLogs *bool) error {
 	if s.config == nil || s.containerID == "" {
 		return fmt.Errorf("container or reservation config not available")
 	}
 
-	settings := formatRCONSetString("logstf_apikey", enabledAPIKey(logsTF, s.config.LogsTFAPIKey)) + "\n" +
-		formatRCONSetString("sm_demostf_apikey", enabledAPIKey(demosTF, s.config.DemosTFAPIKey)) + "\n"
+	mge := s.config.EnableMGELogsUpload
+	if mgeLogs != nil {
+		mge = *mgeLogs
+	}
+	settings := uploadSettings(s.config, logsTF, demosTF, mge)
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		return fmt.Errorf("name upload settings file: %w", err)
@@ -822,7 +836,31 @@ func (s *Sequence) ConfigureUploads(ctx context.Context, logsTF, demosTF bool) e
 
 	s.config.EnableLogsTFUpload = logsTF
 	s.config.EnableDemosTFUpload = demosTF
+	s.config.EnableMGELogsUpload = mge
 	return nil
+}
+
+// uploadSettings is the config that turns each upload on or off by setting or
+// clearing its API key. MGE Logs also stops recording duels while off.
+func uploadSettings(cfg *ReservationConfig, logsTF, demosTF, mgeLogs bool) string {
+	return formatRCONSetString("logstf_apikey", enabledAPIKey(logsTF, cfg.LogsTFAPIKey)) + "\n" +
+		formatRCONSetString("sm_demostf_apikey", enabledAPIKey(demosTF, cfg.DemosTFAPIKey)) + "\n" +
+		formatRCONSetString("mge_logs_enabled", boolConVar(mgeLogsEnabled(cfg, mgeLogs))) + "\n" +
+		formatRCONSetString("mge_logs_apikey", enabledAPIKey(mgeLogs, cfg.MGELogsAPIKey)) + "\n"
+}
+
+// mgeLogsEnabled reports whether MGE Logs should record duels. It records only
+// while its uploads are on and a log site is set up, so duels from a time when
+// uploads were off are never sent later.
+func mgeLogsEnabled(cfg *ReservationConfig, on bool) bool {
+	return on && cfg.MGELogsUploadURL != "" && cfg.MGELogsAPIKey != ""
+}
+
+func boolConVar(value bool) string {
+	if value {
+		return "1"
+	}
+	return "0"
 }
 
 // serverConfigDirectory is where SRCDS looks for configs to exec.

@@ -548,6 +548,12 @@ def _install_i18n_globals(templates: Jinja2Templates) -> None:
     # Branding globals
     env.globals["site_name"] = settings.site_name
     env.globals["source_url"] = settings.source_url
+    # MGE duel log uploads get their own toggle, named after the site and
+    # linking to it, so people can look at the site before uploading there.
+    from app.services.mge_logs import mge_logs_base_url, mge_logs_configured, mge_logs_site_label
+    env.globals["mge_logs_enabled"] = mge_logs_configured()
+    env.globals["mge_logs_label"] = mge_logs_site_label()
+    env.globals["mge_logs_site_url"] = mge_logs_base_url()
     env.globals["base_url"] = settings.base_url
     env.globals["logo_url"] = settings.logo_url
     env.globals["favicon_url"] = settings.favicon_url

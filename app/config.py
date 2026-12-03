@@ -125,6 +125,11 @@ class Settings(BaseSettings):
     demos_tf_apikey: str = ""
     logs_tf_apikey: str = ""
 
+    # Base URL and upload key for the MGE duel log site (summon-logs).
+    # Set both to make the MGE upload toggle available on reservations.
+    mge_logs_url: str = ""
+    mge_logs_apikey: str = ""
+
     # IPinfo token for geolocation (optional — ping submissions work without it)
     ipinfo_token: str = ""
 

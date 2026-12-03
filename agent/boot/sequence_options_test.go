@@ -17,6 +17,46 @@ func TestEnabledAPIKey(t *testing.T) {
 	}
 }
 
+func TestUploadSettingsFollowEachToggle(t *testing.T) {
+	cfg := &ReservationConfig{
+		LogsTFAPIKey:     "logs-key",
+		DemosTFAPIKey:    "demos-key",
+		MGELogsUploadURL: "https://logs.example.test/api/v1/logs/upload",
+		MGELogsAPIKey:    "mge-key",
+	}
+
+	got := uploadSettings(cfg, true, false, true)
+	want := "logstf_apikey \"logs-key\"\nsm_demostf_apikey \"\"\n" +
+		"mge_logs_enabled \"1\"\nmge_logs_apikey \"mge-key\"\n"
+	if got != want {
+		t.Fatalf("logs and MGE on, demos off:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Off stops MGE Logs from recording duels, not only from uploading them.
+	got = uploadSettings(cfg, true, true, false)
+	want = "logstf_apikey \"logs-key\"\nsm_demostf_apikey \"demos-key\"\n" +
+		"mge_logs_enabled \"0\"\nmge_logs_apikey \"\"\n"
+	if got != want {
+		t.Fatalf("MGE off:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestMGELogsRecordOnlyWithASite(t *testing.T) {
+	configured := &ReservationConfig{MGELogsUploadURL: "https://logs.example.test/api/v1/logs/upload", MGELogsAPIKey: "k"}
+	if !mgeLogsEnabled(configured, true) {
+		t.Fatal("configured and on should record")
+	}
+	if mgeLogsEnabled(configured, false) {
+		t.Fatal("off should not record")
+	}
+	if mgeLogsEnabled(&ReservationConfig{MGELogsAPIKey: "k"}, true) {
+		t.Fatal("no upload URL should not record")
+	}
+	if mgeLogsEnabled(&ReservationConfig{MGELogsUploadURL: "https://logs.example.test/api/v1/logs/upload"}, true) {
+		t.Fatal("no key should not record")
+	}
+}
+
 func TestConfigNameValidationRejectsRCONInjection(t *testing.T) {
 	valid := []string{"rgl_6s_5cp_match_pro", "etf2l_6v6_5cp"}
 	for _, name := range valid {

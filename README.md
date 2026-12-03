@@ -13,7 +13,8 @@ operator-owned Instant hosts.
 - Live server status, player list, and map, config, and command controls on
   the reservation page
 - Automatic expiry and cleanup of servers
-- Competitive configs, logs.tf and demos.tf uploads, and optional S3 log storage
+- Competitive configs, logs.tf and demos.tf uploads, MGE duel logs, and
+  optional S3 log storage
 - Translations and customizable branding
 
 ## Repository layout

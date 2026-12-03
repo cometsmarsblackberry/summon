@@ -23,6 +23,7 @@ from app.services.cloud_provider import get_cloud_client, CloudProviderError, Cl
 from app.services.cloud_creation import reconcile_creation_attempt, record_created_instance
 from app.services.competitive_configs import startup_config_file
 from app.services.failure_messages import public_failure_reason
+from app.services.mge_logs import mge_logs_upload_url
 from app.services.provider_priority import (
     get_providers_for_location,
     is_provider_suspended,
@@ -281,9 +282,13 @@ def build_reservation_config(
         "owner_rcon_password": getattr(reservation, "owner_rcon_password", None) or "",
         "enable_logs_tf_upload": reservation.enable_logs_tf_upload,
         "enable_demos_tf_upload": reservation.enable_demos_tf_upload,
+        "enable_mge_logs_upload": bool(getattr(reservation, "enable_mge_logs_upload", True)),
         "container_image": container_image,
         "demos_tf_apikey": settings.demos_tf_apikey,
         "logs_tf_apikey": settings.logs_tf_apikey,
+        # Empty unless both MGE_LOGS_URL and MGE_LOGS_APIKEY are set.
+        "mge_logs_upload_url": mge_logs_upload_url(),
+        "mge_logs_apikey": settings.mge_logs_apikey.strip() if mge_logs_upload_url() else "",
         "server_settings": {
             "fastdl_url": fastdl_url or settings.fastdl_url,
             "hostname_format": settings.tf2_hostname_format.replace("{site_name}", settings.site_name),

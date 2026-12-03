@@ -4695,7 +4695,7 @@ public Action Command_ReservationEnding(int args)
 }
 
 // ============================================================================
-// Upload Link Reporting (logs.tf / demos.tf)
+// Upload Link Reporting (logs.tf / demos.tf / MGE duel logs)
 // ============================================================================
 
 public void LogUploaded(bool success, const char[] logid, const char[] url)
@@ -4713,6 +4713,18 @@ public int DemoUploaded(bool success, const char[] demoid, const char[] url)
 
     ReportUploadLink("demo", demoid, url);
     return 0;
+}
+
+// Forward from MGE Logs (mge_logs.smx), which uploads one log per MGE duel.
+// tf2-summon adds the forward with a patch; see MGELogs_OnLogUploaded in its
+// mge_logs.inc. A failed upload is retried later, so a link can arrive well
+// after its duel ended.
+public void MGELogs_OnLogUploaded(const char[] matchId, const char[] url)
+{
+    if (strlen(matchId) == 0 || strlen(url) == 0)
+        return;
+
+    ReportUploadLink("mge_log", matchId, url);
 }
 
 void ReportUploadLink(const char[] type, const char[] externalId, const char[] uploadUrl)

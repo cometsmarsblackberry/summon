@@ -107,6 +107,8 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_add_column(conn, "reservations", "auto_config_league", "VARCHAR(16)")
     await _migrate_add_column(conn, "reservations", "enable_logs_tf_upload", "BOOLEAN DEFAULT 1")
     await _migrate_add_column(conn, "reservations", "enable_demos_tf_upload", "BOOLEAN DEFAULT 1")
+    await _migrate_add_column(conn, "reservations", "enable_mge_logs_upload", "BOOLEAN DEFAULT 1")
+    await _migrate_add_column(conn, "upload_links", "title", "VARCHAR(200)")
     await _migrate_add_column(conn, "users", "ban_reason", "VARCHAR(255)")
     await _migrate_add_column(conn, "reservations", "plugin_api_key", "VARCHAR(64) DEFAULT ''")
     await _migrate_add_column(conn, "users", "deleted_at", "DATETIME")
