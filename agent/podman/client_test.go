@@ -182,8 +182,9 @@ func TestBuildRunArgsProvidesValidatedStartupMapWithBadlandsCommandFallback(t *t
 			if env := "SUMMON_START_MAP=" + test.want; !slices.Contains(args, env) {
 				t.Fatalf("startup map environment %q missing from %q", env, args)
 			}
-			if len(args) < 4 || !slices.Equal(args[len(args)-4:], []string{"+sv_pure", "2", "+map", "cp_badlands"}) {
-				t.Fatalf("sv_pure and badlands command fallback missing from %q", args)
+			want := []string{"+sv_pure", "2", "+maxplayers", "32", "+map", "cp_badlands"}
+			if len(args) < len(want) || !slices.Equal(args[len(args)-len(want):], want) {
+				t.Fatalf("sv_pure, maxplayers, and badlands command fallback missing from %q", args)
 			}
 		})
 	}

@@ -651,6 +651,10 @@ func BuildRunArgs(cfg ContainerConfig) []string {
 	args = append(args,
 		cfg.Image,
 		"+sv_pure", "2",
+		// TF2 quits on a Mann vs. Machine map when the server has fewer than
+		// 32 slots, and the slot count cannot change while it runs. Without
+		// this the engine default of 24 applies.
+		"+maxplayers", "32",
 		// New images replace this after a successful prefetch. Keeping badlands
 		// here makes old images and failed prefetches safe during rolling deploys.
 		"+map", "cp_badlands",

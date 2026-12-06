@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.19"
+#define PLUGIN_VERSION "1.6.20"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -90,6 +90,9 @@
 #define TF_GAMETYPE_ESCORT 3
 #define TF_TEAM_RED 2
 #define TF_TEAM_BLUE 3
+// TF2 quits on a Mann vs. Machine map when the server has fewer slots than
+// this, SourceTV's included. The slot count cannot change while it runs.
+#define MVM_MIN_MAX_CLIENTS 32
 
 // ConVars - set by agent RCON at boot
 ConVar g_cvOwnerSteamID;
@@ -1344,10 +1347,12 @@ bool AreOwnerCommandArgumentsAllowed(
 {
     if (StrEqual(operation, "changelevel"))
     {
-        if (valueArgumentCount == 1 && IsSafeMapName(firstValue))
-            return true;
-        strcopy(message, messageSize, "Changelevel requires exactly one map name containing only letters, numbers, underscores, or hyphens.");
-        return false;
+        if (valueArgumentCount != 1 || !IsSafeMapName(firstValue))
+        {
+            strcopy(message, messageSize, "Changelevel requires exactly one map name containing only letters, numbers, underscores, or hyphens.");
+            return false;
+        }
+        return !GetMapChangeRefusal(firstValue, message, messageSize);
     }
 
     // Reading the current delay takes no value argument.
@@ -2997,6 +3002,36 @@ public Action Command_Cancel(int client, int args)
 // Map Change (permission gate -- download logic is in mapdownloader plugin)
 // ============================================================================
 
+// Whether the current map plays Mann vs. Machine, which the game sets from the
+// map's entities.
+bool IsMannVsMachine()
+{
+    return FindEntityByClassname(-1, "tf_gamerules") != -1
+        && GameRules_GetProp("m_bPlayingMannVsMachine") != 0;
+}
+
+// Before a map loads, only its name tells it is a Mann vs. Machine map. The
+// game looks up a map's missions by its name, and these maps are named mvm_*.
+bool IsMannVsMachineMapName(const char[] mapName)
+{
+    return strncmp(mapName, "mvm_", 4, false) == 0;
+}
+
+// Gets why the server cannot change to a map. Returns false if it can.
+bool GetMapChangeRefusal(const char[] mapName, char[] message, int messageSize)
+{
+    if (MaxClients >= MVM_MIN_MAX_CLIENTS || !IsMannVsMachineMapName(mapName))
+        return false;
+
+    Format(
+        message,
+        messageSize,
+        "Cannot change to %s: Mann vs. Machine maps need a server started with 32 player slots, and this one has fewer.",
+        mapName
+    );
+    return true;
+}
+
 public Action Command_Map(int client, int args)
 {
     if (client == 0)
@@ -3031,6 +3066,14 @@ Action HandleOwnerMapCommand(int client, int args, const char[] trigger)
 
 void RequestOwnerMapChange(int client, const char[] mapName)
 {
+    // Refused before mapdownloader would download the map.
+    char refusal[256];
+    if (GetMapChangeRefusal(mapName, refusal, sizeof(refusal)))
+    {
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x07FF6666%s", refusal);
+        return;
+    }
+
     // Fire forward so mapdownloader (or other plugins) can act on it.
     Action result;
     Call_StartForward(g_fwdOnMapChangeRequested);
@@ -3187,9 +3230,27 @@ bool GetSTVAudience(int &spectators, int &relays)
 
 public Action Command_Changelevel(int args)
 {
+    if (args < 1)
+        return Plugin_Continue;
+
+    char mapName[PLATFORM_MAX_PATH];
+    GetCmdArg(1, mapName, sizeof(mapName));
+
+    // The game would quit on the new map. Every changelevel ends up here,
+    // whether from the web panel, owner commands, RCON, an admin's sm_map, or
+    // the next map after a match.
+    char refusal[256];
+    if (GetMapChangeRefusal(mapName, refusal, sizeof(refusal)))
+    {
+        LogMessage("[summon] Refused changelevel to %s: the server has %d slots", mapName, MaxClients);
+        PrintToServer("[summon] %s", refusal);
+        PrintToChatAll("\x01[\x07FF6600Summon\x01] \x07FF6666%s", refusal);
+        return Plugin_Stop;
+    }
+
     // g_bSTVWaitActive stays set until the map changes, so a second
     // changelevel, and Summon's own when the wait ends, go straight through.
-    if (args < 1 || g_bSTVWaitActive)
+    if (g_bSTVWaitActive)
         return Plugin_Continue;
 
     int waitSeconds = GetSTVWaitSeconds();
@@ -3198,8 +3259,6 @@ public Action Command_Changelevel(int args)
 
     // mapdownloader handles a missing map and changes the level again once
     // it is downloaded.
-    char mapName[PLATFORM_MAX_PATH];
-    GetCmdArg(1, mapName, sizeof(mapName));
     if (!IsMapValid(mapName))
         return Plugin_Continue;
 
@@ -3710,12 +3769,18 @@ bool IsMGEConfig(const char[] cfgFile)
 }
 
 // A server starts without bots. The reset config's tf_bot_quota 0 only removes
-// the bots that count toward the quota, and bot_kick needs sv_cheats.
+// the bots that count toward the quota, and bot_kick needs sv_cheats. In Mann
+// vs. Machine the game connects the robots itself and keeps the idle ones in
+// spectator. Kicked, they do not come back until the map loads again, so only
+// bots on RED, the players' team, are removed there.
 void KickBots()
 {
+    bool mannVsMachine = IsMannVsMachine();
     for (int i = 1; i <= MaxClients; i++)
     {
         if (!IsClientConnected(i) || !IsFakeClient(i) || IsClientSourceTV(i) || IsClientReplay(i))
+            continue;
+        if (mannVsMachine && (!IsClientInGame(i) || GetClientTeam(i) != TF_TEAM_RED))
             continue;
 
         KickClient(i, "Removed by summon_reset");
@@ -4324,6 +4389,29 @@ bool CheckConfigMismatch()
     if (!IsAnyHumanInGame())
         return false;
 
+    char map[PLATFORM_MAX_PATH];
+    char mapName[PLATFORM_MAX_PATH];
+    GetCurrentMap(map, sizeof(map));
+    if (!GetMapDisplayName(map, mapName, sizeof(mapName)))
+        strcopy(mapName, sizeof(mapName), map);
+
+    // Every config but summon_reset is for matches between players, with
+    // settings such as SOAP DM or an item whitelist. The whitelist applies in
+    // Mann vs. Machine too, which the game plays in tournament mode.
+    if (IsMannVsMachine())
+    {
+        if (StrEqual(g_sCurrentConfig, "none"))
+            return true;
+
+        PrintToChatAll(
+            "\x01[\x07FF6600Summon\x01] \x07FF6666Config mismatch: \x07FFFF00%s\x01 is Mann vs. Machine, but the config is \x07FFFF00%s\x01.",
+            mapName,
+            g_sCurrentConfig
+        );
+        PrintToChatAll("\x01[\x07FF6600Summon\x01] The reservation owner can load \x0799FF99!config summon_reset\x01 instead.");
+        return true;
+    }
+
     int start, end;
     ConfigMode configMode = GetConfigMode(g_sCurrentConfig, start, end);
     if (configMode == ConfigMode_Unknown)
@@ -4333,12 +4421,6 @@ bool CheckConfigMismatch()
     ConfigMode mapMode = GetMapMode(mapModeName, sizeof(mapModeName));
     if (mapMode == ConfigMode_Unknown || mapMode == configMode)
         return true;
-
-    char map[PLATFORM_MAX_PATH];
-    char mapName[PLATFORM_MAX_PATH];
-    GetCurrentMap(map, sizeof(map));
-    if (!GetMapDisplayName(map, mapName, sizeof(mapName)))
-        strcopy(mapName, sizeof(mapName), map);
 
     PrintToChatAll(
         "\x01[\x07FF6600Summon\x01] \x07FF6666Config mismatch: \x07FFFF00%s\x01 is %s, but the config is \x07FFFF00%s\x01.",
@@ -4489,6 +4571,12 @@ bool GetAutoConfigKind(char[] kind, int kindSize, char[] modeName, int modeNameS
     GetCurrentMap(map, sizeof(map));
 
     formatBased = false;
+    if (IsMannVsMachine())
+    {
+        strcopy(kind, kindSize, "mvm");
+        strcopy(modeName, modeNameSize, "Mann vs. Machine");
+        return true;
+    }
     if (StrContains(map, "ultiduo", false) != -1)
     {
         strcopy(kind, kindSize, "ultiduo");
@@ -4524,6 +4612,17 @@ bool GetAutoConfigKind(char[] kind, int kindSize, char[] modeName, int modeNameS
 // or the server lacks the file.
 bool FindAutoConfig(const char[] kind, char[] cfgFile, int cfgFileSize)
 {
+    // Mann vs. Machine is played against the game's robots, which no league
+    // config is for, so every league gets the server's defaults.
+    if (StrEqual(kind, "mvm"))
+    {
+        strcopy(cfgFile, cfgFileSize, "summon_reset");
+        if (IsAllowedConfig(cfgFile))
+            return true;
+        cfgFile[0] = '\0';
+        return false;
+    }
+
     for (int i = 0; i < sizeof(g_sAutoConfigs); i++)
     {
         if (StrEqual(g_sAutoConfigs[i][0], g_sAutoLeague) && StrEqual(g_sAutoConfigs[i][1], kind))
@@ -4566,7 +4665,10 @@ bool ApplyAutoConfig(bool announce)
         return false;
     }
 
-    if (StrEqual(cfgFile, g_sCurrentConfig))
+    // summon_reset shows as none once loaded. A server no config has been
+    // loaded on yet shows as none too, and has the same defaults.
+    if (StrEqual(cfgFile, g_sCurrentConfig)
+        || (StrEqual(cfgFile, "summon_reset") && StrEqual(g_sCurrentConfig, "none")))
     {
         if (announce)
         {

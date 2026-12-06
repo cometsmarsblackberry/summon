@@ -35,6 +35,8 @@ image. Operators do not install the plugins or their dependencies separately.
   downloader is installed.
 - Holds a map change during or after a match until SourceTV viewers have
   caught up, but only while someone is watching.
+- Refuses [Mann vs. Machine](#mann-vs-machine) maps on servers with too few
+  player slots for them, where the game would quit.
 
 ## Commands
 
@@ -94,9 +96,10 @@ rgl_  etf2l_  fbtf_  tfarena_  ultitrio_  ozfortress_  cltf2_  afc_  af_
 ```
 
 The special `summon_reset` config resets the server to its defaults and
-removes every bot except SourceTV. Loading an RGL config also enables Summon's
-built-in RGL plugin set; loading any other config, including `summon_reset`,
-disables it again. Disabling it also unloads
+removes every bot except SourceTV. On a Mann vs. Machine map it removes only
+bots on RED and leaves the game's robots. Loading an RGL config also enables
+Summon's built-in RGL plugin set; loading any other config, including
+`summon_reset`, disables it again. Disabling it also unloads
 `p4sstime` and `roundtimer_override`, which RGL configs load from
 `plugins/disabled/` themselves. While the set is loaded, RGL's QoL plugin holds
 map changes for SourceTV instead of Summon; see
@@ -152,7 +155,8 @@ point maps as `5cp` or `3cp`. A Payload Race config on a Payload map matters
 most: its win limit counts checkpoints there, so the match can end before the
 last one. Nothing is reported for configs named for no mode, such as
 `etf2l_ultiduo`, for modes without a config of their own, or for BBall,
-Ultiduo, Ultitrio, and King of the Flag maps.
+Ultiduo, Ultitrio, and King of the Flag maps. On a Mann vs. Machine map every
+config but `summon_reset` is reported, and Summon suggests `summon_reset`.
 
 ### Auto config
 
@@ -178,8 +182,12 @@ rarely do. Auto loads a config:
 | CTF | `etf2l_6v6_ctf`, `etf2l_9v9_ctf` | none | none |
 | Ultiduo | `etf2l_ultiduo` | `rgl_ud_ultiduo` | `ozfortress_ultiduo` |
 | BBall | `etf2l_bball` | none | `ozfortress_bball` |
+| Mann vs. Machine | `summon_reset` | `summon_reset` | `summon_reset` |
 
 Ultiduo and BBall maps are recognized by name, as for the mismatch warning.
+League configs are for matches between two teams of players, so on Mann vs.
+Machine maps Auto resets the server to its defaults. A server no config has
+been loaded on yet counts as reset already.
 On a map Auto has no config for, such as Payload Race or a 6v6 Attack/Defend
 map under ozfortress, the loaded config stays and the mismatch warning
 reports it. Loading any other config, through any of the ways listed above,
@@ -259,7 +267,9 @@ Owner-command execution has the following safeguards:
 - Semicolons, line breaks, control characters, and command lines of 512 bytes
   or more are rejected.
 - `changelevel` requires exactly one map name containing only letters, numbers,
-  underscores, or hyphens.
+  underscores, or hyphens, and refuses
+  [Mann vs. Machine](#mann-vs-machine) maps on servers with fewer than 32
+  slots.
 - `mp_tournament_whitelist` may only read the current value, clear it, or name
   one existing `cfg/*.txt` file without path traversal.
 - `kickid` takes a user ID from `status` or a SteamID, and refuses SourceTV's
@@ -419,6 +429,26 @@ every map change for `tv_delay` plus 3 seconds after a round ends, even when
 nobody is watching, so Summon keeps it off. Under RGL configs, RGL's QoL plugin
 holds map changes after a match itself, so Summon leaves the setting and the
 wait to it.
+
+## Mann vs. Machine
+
+On a Mann vs. Machine map TF2 quits when the server has fewer than 32 slots,
+SourceTV's included, and the slot count cannot change while the server runs.
+The Summon agent starts servers with `+maxplayers 32` (33 slots with
+SourceTV). The game itself then limits each mission to 6 defenders and 10
+connected players, and keeps the other slots for its 22 robots.
+
+On a server started with fewer slots, Summon refuses maps named `mvm_*`, the
+names Mann vs. Machine maps have, and says why in chat. It refuses the
+owner's `!map` and map menu before downloading the map, `changelevel` among
+the owner's allowlisted commands, and every other `changelevel`, such as one
+from the web panel, the server console, or RCON, or the next map after a
+match. Only the engine's `map` command, which owners cannot run, gets past
+it.
+
+The game connects the robots itself, and once kicked they stay away until the
+map loads again, so `summon_reset` leaves them in place. With
+[Auto config](#auto-config) on, a Mann vs. Machine map gets `summon_reset`.
 
 ## Backend integration
 
