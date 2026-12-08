@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     vultr_api_key: str = ""
     gcore_api_key: str = ""
     gcore_project_id: int = 0
+    zenlayer_access_key_id: str = ""
+    zenlayer_access_key_password: str = ""
     
     # Steam
     steam_api_key: str = ""
@@ -187,9 +189,18 @@ class Settings(BaseSettings):
         return bool(self.gcore_api_key) and bool(self.gcore_project_id)
 
     @property
+    def zenlayer_configured(self) -> bool:
+        """Check if Zenlayer API is configured."""
+        return bool(self.zenlayer_access_key_id) and bool(self.zenlayer_access_key_password)
+
+    @property
     def cloud_configured(self) -> bool:
         """Check if any cloud provider is configured."""
-        return self.vultr_configured or self.gcore_configured
+        return (
+            self.vultr_configured
+            or self.gcore_configured
+            or self.zenlayer_configured
+        )
     
     @property
     def steam_configured(self) -> bool:

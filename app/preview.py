@@ -41,6 +41,8 @@ os.environ.update(
         "VULTR_API_KEY": "",
         "GCORE_API_KEY": "",
         "GCORE_PROJECT_ID": "0",
+        "ZENLAYER_ACCESS_KEY_ID": "",
+        "ZENLAYER_ACCESS_KEY_PASSWORD": "",
         "STEAM_API_KEY": "",
         "HCAPTCHA_SITE_KEY": "",
         "HCAPTCHA_SECRET_KEY": "",

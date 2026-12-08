@@ -28,6 +28,8 @@ class PreviewEnvironmentTests(unittest.TestCase):
                 "VULTR_API_KEY": "should-be-cleared",
                 "GCORE_API_KEY": "should-be-cleared",
                 "GCORE_PROJECT_ID": "99",
+                "ZENLAYER_ACCESS_KEY_ID": "should-be-cleared",
+                "ZENLAYER_ACCESS_KEY_PASSWORD": "should-be-cleared",
                 "STEAM_API_KEY": "should-be-cleared",
                 "HCAPTCHA_SITE_KEY": "should-be-cleared",
                 "HCAPTCHA_SECRET_KEY": "should-be-cleared",

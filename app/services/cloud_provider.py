@@ -81,6 +81,9 @@ def get_cloud_client(provider_code: str = "vultr") -> Optional[CloudProvider]:
     elif provider_code == "gcore":
         from app.services.gcore import get_gcore_client
         return get_gcore_client()
+    elif provider_code == "zenlayer":
+        from app.services.zenlayer import get_zenlayer_client
+        return get_zenlayer_client()
     return None
 
 

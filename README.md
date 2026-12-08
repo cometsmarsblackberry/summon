@@ -2,7 +2,7 @@
 
 On-demand Team Fortress 2 server reservations. Players sign in with Steam,
 pick a location, and get a private TF2 server for the length of their
-reservation. Servers run on cloud VMs (Vultr, Gcore) or on
+reservation. Servers run on cloud VMs (Vultr, Gcore, Zenlayer) or on
 operator-owned Instant hosts.
 
 ## Features

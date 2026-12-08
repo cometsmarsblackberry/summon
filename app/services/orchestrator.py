@@ -868,6 +868,10 @@ async def seed_default_providers(db: AsyncSession) -> None:
     default_providers = [
         Provider(code="vultr", name="Vultr", billing_model="hourly", enabled=True, display_order=1),
         Provider(code="gcore", name="Gcore", billing_model="per_second", enabled=False, display_order=2),
+        Provider(
+            code="zenlayer", name="Zenlayer", billing_model="per_second",
+            instance_plan="z2a.cpu.2", enabled=False, display_order=4,
+        ),
     ]
 
     existing = await db.execute(select(Provider.code))
