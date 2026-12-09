@@ -275,7 +275,7 @@ Owner-command execution has the following safeguards:
 - `kickid` takes a user ID from `status` or a SteamID, and refuses SourceTV's
   user ID. `kickall` leaves SourceTV connected.
 - `sv_password` can be read or set to 1 to 64 characters without quotes, but
-  not cleared.
+  not cleared. The reservation page shows the new password within seconds.
 - `log` only turns logging on.
 - `logaddress_add` takes one public IPv4 address or host name, and a port.
   Private, loopback, and reserved addresses are refused, and at most four
@@ -457,7 +457,7 @@ sends authenticated JSON requests to:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /internal/reservations/<number>/players` | Current human-player snapshot, map, config, and whether Auto config is on. The reply's `auto_league` names Auto's league for the server's region. |
+| `POST /internal/reservations/<number>/players` | Current human-player snapshot, map, config, whether Auto config is on, and the server's `sv_password` and `tv_password`, so the reservation page shows passwords changed in game or over RCON. Sent every ten seconds, and right after either password changes. The reply's `auto_league` names Auto's league for the server's region. |
 | `POST /internal/reservations/<number>/end` | Owner-confirmed early end. |
 | `POST /internal/reservations/<number>/uploads` | logs.tf or demos.tf upload metadata. |
 | `GET /internal/reservations/<number>/maps` | The maps the reservation form offers, for the owner's Change Map menu and `maps` command. Fetched in the background at every map start and retried every minute after a failure. A 404 from an older backend waits for the next map. |

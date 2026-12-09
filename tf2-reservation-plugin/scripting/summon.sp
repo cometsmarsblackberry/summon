@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.20"
+#define PLUGIN_VERSION "1.6.21"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -93,6 +93,9 @@
 // TF2 quits on a Mann vs. Machine map when the server has fewer slots than
 // this, SourceTV's included. The slot count cannot change while it runs.
 #define MVM_MIN_MAX_CLIENTS 32
+// Room for longer passwords than owners can set (64 characters), so that a
+// password is never cut short to one the backend would accept.
+#define MAX_REPORTED_PASSWORD_LENGTH 128
 
 // ConVars - set by agent RCON at boot
 ConVar g_cvOwnerSteamID;
@@ -104,6 +107,13 @@ ConVar g_cvAPIKey;
 // 1 when the reservation publishes the server's address. Without it, players
 // connect through Steam's relays and the address stays hidden.
 ConVar g_cvDirectConnect;
+
+// The server and SourceTV passwords. Player updates report them, as owners
+// and lobby sites can change them, so that the reservation page shows the
+// passwords that work.
+ConVar g_cvJoinPassword;
+ConVar g_cvTVPassword;
+Handle g_hPasswordReportTimer = INVALID_HANDLE;
 
 // Forward
 GlobalForward g_fwdOnMapChangeRequested;
@@ -281,6 +291,18 @@ public void OnPluginStart()
     else
     {
         tvDelay.Flags |= FCVAR_NOTIFY;
+    }
+
+    g_cvJoinPassword = FindConVar("sv_password");
+    g_cvTVPassword = FindConVar("tv_password");
+    if (g_cvJoinPassword == null || g_cvTVPassword == null)
+    {
+        LogError("[summon] sv_password or tv_password not found; the reservation page will not show password changes");
+    }
+    else
+    {
+        g_cvJoinPassword.AddChangeHook(ConVar_PasswordChanged);
+        g_cvTVPassword.AddChangeHook(ConVar_PasswordChanged);
     }
 
     g_cvTournament = FindConVar("mp_tournament");
@@ -601,6 +623,8 @@ void SendPlayerUpdate()
     body.SetBool("auto_config", g_bAutoConfig);
     if (g_fLastRconCommand >= 0.0)
         body.SetInt("rcon_idle_seconds", RoundToFloor(GetEngineTime() - g_fLastRconCommand));
+    AddPasswordToPlayerUpdate(body, "password", g_cvJoinPassword);
+    AddPasswordToPlayerUpdate(body, "tv_password", g_cvTVPassword);
 
     // Send HTTP POST
     char url[512];
@@ -611,6 +635,32 @@ void SendPlayerUpdate()
     request.SetHeader("Content-Type", "application/json");
     request.Post(body, OnPlayerUpdateResponse);
     delete body;
+}
+
+void AddPasswordToPlayerUpdate(JSONObject body, const char[] key, ConVar password)
+{
+    if (password == null)
+        return;
+
+    char value[MAX_REPORTED_PASSWORD_LENGTH];
+    password.GetString(value, sizeof(value));
+    body.SetString(key, value);
+}
+
+public void ConVar_PasswordChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+    // One report covers both passwords, and every change made before it.
+    if (StrEqual(oldValue, newValue) || g_hPasswordReportTimer != INVALID_HANDLE)
+        return;
+
+    g_hPasswordReportTimer = CreateTimer(0.1, Timer_ReportPasswords);
+}
+
+public Action Timer_ReportPasswords(Handle timer)
+{
+    g_hPasswordReportTimer = INVALID_HANDLE;
+    SendPlayerUpdate();
+    return Plugin_Stop;
 }
 
 public void OnPlayerUpdateResponse(HTTPResponse response, any data, const char[] error)

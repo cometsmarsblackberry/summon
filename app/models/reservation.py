@@ -88,10 +88,13 @@ class Reservation(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     
-    # Credentials (auto-generated)
-    password: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Credentials (auto-generated). The plugin reports the server and SourceTV
+    # passwords when they change on the server, so those two hold the server's
+    # current values. Owners may set up to 64 characters. SQLite does not
+    # enforce the lengths, so existing databases need no migration.
+    password: Mapped[str] = mapped_column(String(64), nullable=False)
     rcon_password: Mapped[str] = mapped_column(String(16), nullable=False)
-    tv_password: Mapped[str] = mapped_column(String(16), nullable=False)
+    tv_password: Mapped[str] = mapped_column(String(64), nullable=False)
     
     # Server config
     first_map: Mapped[str] = mapped_column(String(64), nullable=False, default="cp_badlands")

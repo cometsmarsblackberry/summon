@@ -2008,6 +2008,10 @@ class PlayerUpdateRequest(BaseModel):
     # Seconds since the agent's RCON gateway last forwarded a command. Left
     # out before the first one, and by older plugins.
     rcon_idle_seconds: int | None = None
+    # The server's sv_password and tv_password. Owners and lobby sites can
+    # change them in game or over RCON. Older plugins leave them out.
+    password: str | None = None
+    tv_password: str | None = None
 
 
 class PlayerUpdateResponse(BaseModel):
@@ -2115,6 +2119,37 @@ def _update_persisted_server_state(
     return changed
 
 
+# The longest server password owner commands accept.
+MAX_REPORTED_PASSWORD_LENGTH = 64
+
+
+def _update_persisted_passwords(
+    reservation: Reservation,
+    password: str | None,
+    tv_password: str | None,
+) -> bool:
+    """Apply the passwords the server reports and say whether a write is needed.
+
+    Owner commands, the web console, and lobby sites over RCON can set
+    sv_password, so the reservation page shows the server's own values. An
+    empty password is never stored: owners cannot clear it, and the page would
+    have nothing to show. A longer value than owners can set is ignored too.
+    """
+    changed = False
+    for field, value in (("password", password), ("tv_password", tv_password)):
+        if not value or len(value) > MAX_REPORTED_PASSWORD_LENGTH:
+            continue
+        if getattr(reservation, field) != value:
+            setattr(reservation, field, value)
+            logger.info(
+                "Reservation #%s: the server reported a new %s",
+                reservation.reservation_number,
+                "SourceTV password" if field == "tv_password" else "server password",
+            )
+            changed = True
+    return changed
+
+
 @router.post("/reservations/{reservation_number}/players", response_model=PlayerUpdateResponse)
 async def update_players(
     reservation_number: int,
@@ -2122,8 +2157,9 @@ async def update_players(
     x_api_key: str = Header(..., alias="X-API-Key"),
 ):
     """
-    Update player list, map, and config for a reservation.
-    Called by SourceMod plugin on player join/leave, map start, and config load.
+    Update player list, map, config, and passwords for a reservation.
+    Called by SourceMod plugin on player join/leave, map start, config load,
+    and password changes.
     """
     if not await validate_reservation_api_key(reservation_number, x_api_key):
         raise HTTPException(status_code=403, detail="Invalid API key")
@@ -2168,12 +2204,20 @@ async def update_players(
             body.config_file,
             body.auto_config,
         )
+        passwords_changed = _update_persisted_passwords(
+            reservation, body.password, body.tv_password
+        )
         stored_league = reservation.auto_config_league
         auto_league = await reservation_auto_config_league(reservation, db)
 
         # Periodic updates arrive every ten seconds. Avoid an unnecessary
         # transaction commit when none of the persisted state changed.
-        if changed or server_state_changed or auto_league != stored_league:
+        if (
+            changed
+            or server_state_changed
+            or passwords_changed
+            or auto_league != stored_league
+        ):
             await db.commit()
 
     return PlayerUpdateResponse(success=True, auto_league=auto_league)
