@@ -18,14 +18,14 @@ class InstancePlanTests(unittest.IsolatedAsyncioTestCase):
         reservation = SimpleNamespace(
             id=35,
             reservation_number=35,
-            location="vultr-mad",
+            location="gcore-mad",
             instance_id=None,
         )
         loc_provider = SimpleNamespace(
             # Exercise the shared adapter path; durable Vultr creation has
             # database-backed coverage in test_cloud_creation.py.
-            provider_code="onidel",
-            provider_region="mad",
+            provider_code="gcore",
+            provider_region="152",
             instance_plan=location_plan,
         )
         provider_record = SimpleNamespace(instance_plan=provider_plan)
@@ -33,7 +33,7 @@ class InstancePlanTests(unittest.IsolatedAsyncioTestCase):
             create_instance=AsyncMock(
                 return_value=CloudInstanceData(
                     id="cloud-instance-id",
-                    region="mad",
+                    region="152",
                     plan=returned_plan,
                     main_ip="192.0.2.1",
                     status="active",
@@ -69,25 +69,25 @@ class InstancePlanTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_plan_is_used_when_location_override_is_unset(self):
         instance, client = await self._create_instance(
             location_plan=None,
-            provider_plan="vhf-2c-2gb",
-            returned_plan="vhf-2c-2gb",
+            provider_plan="g2-cpu-4-4",
+            returned_plan="g2-cpu-4-4",
         )
 
         self.assertEqual(
-            "vhf-2c-2gb",
+            "g2-cpu-4-4",
             client.create_instance.await_args.kwargs["plan"],
         )
-        self.assertEqual("vhf-2c-2gb", instance.shape)
+        self.assertEqual("g2-cpu-4-4", instance.shape)
 
     async def test_location_plan_override_takes_precedence(self):
         _, client = await self._create_instance(
-            location_plan="vhp-1c-1gb",
-            provider_plan="vhf-2c-2gb",
-            returned_plan="vhp-1c-1gb",
+            location_plan="g2-cpu-2-2",
+            provider_plan="g2-cpu-4-4",
+            returned_plan="g2-cpu-2-2",
         )
 
         self.assertEqual(
-            "vhp-1c-1gb",
+            "g2-cpu-2-2",
             client.create_instance.await_args.kwargs["plan"],
         )
 

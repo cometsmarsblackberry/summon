@@ -35,15 +35,12 @@ for _key, _value in _PREVIEW_DEFAULTS.items():
     os.environ.setdefault(_key, _value)
 
 # Never inherit real integration credentials from a developer's shell or
-# project .env file. The fake Onidel values only satisfy the UI availability
-# gate; preview locations use an unconfigured Vultr client.
+# project .env file.
 os.environ.update(
     {
         "VULTR_API_KEY": "",
         "GCORE_API_KEY": "",
         "GCORE_PROJECT_ID": "0",
-        "ONIDEL_API_KEY": "preview-not-a-real-key",
-        "ONIDEL_TEAM_ID": "1",
         "STEAM_API_KEY": "",
         "HCAPTCHA_SITE_KEY": "",
         "HCAPTCHA_SECRET_KEY": "",
@@ -87,6 +84,9 @@ from app.routers.internal import (
 )
 from app.services.owner_commands import OWNER_COMMAND_RESULT_MARKER
 from app.services.competitive_configs import filter_user_selectable
+
+
+app.state.preview_reservation_form = True
 
 
 _PREVIEW_STEAM_ID = "76561198000000000"

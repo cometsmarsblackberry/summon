@@ -2,7 +2,7 @@
 
 On-demand Team Fortress 2 server reservations. Players sign in with Steam,
 pick a location, and get a private TF2 server for the length of their
-reservation. Servers run on cloud VMs (Vultr, Gcore, Onidel) or on
+reservation. Servers run on cloud VMs (Vultr, Gcore) or on
 operator-owned Instant hosts.
 
 ## Features
@@ -69,6 +69,11 @@ docker compose -f docker-compose.prod.yml up -d
 The production stack puts Caddy in front of the app. Caddy obtains a TLS
 certificate for `BASE_URL`, or for `ORIGIN_HOSTNAME` when the site is behind a
 CDN. Set `SUMMON_IMAGE` to pin a release.
+
+When upgrading from a version that supports Onidel, use that version to drain
+and delete all Onidel VMs before upgrading. Startup removes the Onidel provider
+and its mappings while keeping the locations for other providers and Instant
+hosts. Remove `ONIDEL_API_KEY` and `ONIDEL_TEAM_ID` from `.env` after draining.
 
 Instant hosts are added from the admin panel's Instant Hosts tab, which
 generates a one-line install command for the host. Scheduling on them stays

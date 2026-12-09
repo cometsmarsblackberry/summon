@@ -14,10 +14,6 @@ services:
       SITE_NAME: Summon Preview
       LOG_DIR: /data/logs
       PYTHONDONTWRITEBYTECODE: "1"
-      # Makes the creation form available without configuring a real provider.
-      # Preview locations use unconfigured Vultr fixtures, so no provider API is called.
-      ONIDEL_API_KEY: preview-not-a-real-key
-      ONIDEL_TEAM_ID: "1"
     command:
       - uvicorn
       - app.preview:app

@@ -218,6 +218,7 @@ async def home(
             "cloud_configured": (
                 settings.cloud_configured
                 or any(item.get("instant_available") for item in initial_status.values())
+                or getattr(request.app.state, "preview_reservation_form", False)
             ),
             "beta_mode": settings.beta_mode,
             "beta_locked": beta_locked,

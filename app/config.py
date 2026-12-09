@@ -24,8 +24,6 @@ class Settings(BaseSettings):
     vultr_api_key: str = ""
     gcore_api_key: str = ""
     gcore_project_id: int = 0
-    onidel_api_key: str = ""
-    onidel_team_id: str = ""
     
     # Steam
     steam_api_key: str = ""
@@ -189,14 +187,9 @@ class Settings(BaseSettings):
         return bool(self.gcore_api_key) and bool(self.gcore_project_id)
 
     @property
-    def onidel_configured(self) -> bool:
-        """Check if Onidel API is configured."""
-        return bool(self.onidel_api_key) and bool(self.onidel_team_id)
-
-    @property
     def cloud_configured(self) -> bool:
         """Check if any cloud provider is configured."""
-        return self.vultr_configured or self.gcore_configured or self.onidel_configured
+        return self.vultr_configured or self.gcore_configured
     
     @property
     def steam_configured(self) -> bool:

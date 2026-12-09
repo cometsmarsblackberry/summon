@@ -146,6 +146,7 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_enabled_locations_nullable(conn)
     await _migrate_instant_hosts_public_ipv4_nullable(conn)
     await _migrate_shared_container_image(conn)
+    await _migrate_remove_onidel(conn)
     await _backfill_motd_tokens(conn)
     await _correct_sdr_source_tv_ports(conn)
     await _migrate_create_indexes(conn)
@@ -333,6 +334,31 @@ async def _migrate_enabled_locations_nullable(conn) -> None:
     await conn.execute(text(
         "ALTER TABLE enabled_locations__instant_migration RENAME TO enabled_locations"
     ))
+
+
+async def _migrate_remove_onidel(conn) -> None:
+    """Detach retired Onidel mappings after its VMs have been drained."""
+    instance_id = (await conn.execute(text("""
+        SELECT instance.id
+        FROM cloud_instances AS instance
+        LEFT JOIN enabled_locations AS location ON location.code = instance.location
+        WHERE COALESCE(NULLIF(instance.provider_code, ''), location.provider) = 'onidel'
+        LIMIT 1
+    """))).scalar_one_or_none()
+    if instance_id is not None:
+        raise RuntimeError(
+            "Onidel VMs are still tracked in the database. Start the previous "
+            "Summon version and drain and delete all Onidel VMs before upgrading."
+        )
+
+    await conn.execute(text("DELETE FROM location_providers WHERE provider_code = 'onidel'"))
+    await conn.execute(text("""
+        UPDATE enabled_locations
+        SET provider = NULL, provider_region = NULL, vultr_region = NULL,
+            instance_plan = NULL, region_instance_limit = NULL
+        WHERE provider = 'onidel'
+    """))
+    await conn.execute(text("DELETE FROM providers WHERE code = 'onidel'"))
 
 
 async def _migrate_instant_hosts_public_ipv4_nullable(conn) -> None:

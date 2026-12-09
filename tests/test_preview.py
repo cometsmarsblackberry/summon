@@ -25,8 +25,6 @@ class PreviewEnvironmentTests(unittest.TestCase):
                 "BASE_URL": "http://127.0.0.1:8000",
                 "BETA_MODE": "false",
                 "LOG_DIR": str(data_dir / "logs"),
-                "ONIDEL_API_KEY": "should-be-replaced",
-                "ONIDEL_TEAM_ID": "99",
                 "VULTR_API_KEY": "should-be-cleared",
                 "GCORE_API_KEY": "should-be-cleared",
                 "GCORE_PROJECT_ID": "99",
@@ -93,6 +91,7 @@ class PreviewEnvironmentTests(unittest.TestCase):
                     'login_location': login.headers.get('location'),
                     'has_session': bool(session),
                     'home_status': home.status_code,
+                    'can_reserve': 'canReserve: true' in home.text,
                     'has_user': 'UI Tester' in home.text,
                     'has_location': (
                         'Helsinki' in home.text and 'Finland' in home.text
@@ -101,8 +100,7 @@ class PreviewEnvironmentTests(unittest.TestCase):
                     'configs_available': configs.get('available'),
                     'config_leagues': sorted(configs.get('configs', {}).keys()),
                     'real_integrations_disabled': not any((
-                        settings.vultr_configured,
-                        settings.gcore_configured,
+                        settings.cloud_configured,
                         settings.steam_configured,
                         settings.hcaptcha_configured,
                     )),
@@ -132,6 +130,7 @@ class PreviewEnvironmentTests(unittest.TestCase):
         self.assertEqual("/", payload["login_location"])
         self.assertTrue(payload["has_session"])
         self.assertEqual(200, payload["home_status"])
+        self.assertTrue(payload["can_reserve"])
         self.assertTrue(payload["has_user"])
         self.assertTrue(payload["has_location"])
         self.assertTrue(payload["has_uploads"])
