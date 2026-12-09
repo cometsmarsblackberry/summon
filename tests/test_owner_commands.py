@@ -210,8 +210,9 @@ class OwnerCommandPolicyTests(unittest.TestCase):
     def test_checked_in_allowlist_includes_changelevel(self):
         self.assertIn("changelevel", get_owner_commands())
 
-    def test_checked_in_allowlist_limits_sourcetv_to_delay_and_read_only_details(self):
-        # The plugin lets tv_port, tv_password, and tv_status only be read.
+    def test_checked_in_allowlist_limits_sourcetv_to_delay_password_and_details(self):
+        # The plugin lets tv_port and tv_status only be read, and tv_password
+        # only be set to a non-empty value.
         sourcetv = {name for name in get_owner_commands() if name.startswith("tv_")}
         self.assertEqual({"tv_delay", "tv_port", "tv_password", "tv_status"}, sourcetv)
 

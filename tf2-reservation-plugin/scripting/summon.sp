@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.21"
+#define PLUGIN_VERSION "1.6.22"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -41,7 +41,7 @@
 // removing a name in a loop cannot start an unbounded number of them.
 #define MAX_LOG_HOST_LOOKUPS 8
 #define LOG_HOST_LOOKUP_TIMEOUT 5
-#define MAX_OWNER_JOIN_PASSWORD_LENGTH 64
+#define MAX_OWNER_PASSWORD_LENGTH 64
 // The game log goes to every log receiver, so players' addresses are taken
 // out of it. The lines as the game wrote them are kept in this SourceMod log,
 // which only the operator's log archive collects.
@@ -1448,8 +1448,8 @@ bool AreOwnerCommandArgumentsAllowed(
     }
 
     // These take no arguments: most report state, and logaddress_delall
-    // removes every log receiver. hostname, maxplayers, and the tv_ entries
-    // can be read but not changed.
+    // removes every log receiver. hostname, maxplayers, tv_port, and
+    // tv_status can be read but not changed.
     if (StrEqual(operation, "status")
         || StrEqual(operation, "users")
         || StrEqual(operation, "hostname")
@@ -1457,7 +1457,6 @@ bool AreOwnerCommandArgumentsAllowed(
         || StrEqual(operation, "logaddress_list")
         || StrEqual(operation, "logaddress_delall")
         || StrEqual(operation, "tv_port")
-        || StrEqual(operation, "tv_password")
         || StrEqual(operation, "tv_status"))
     {
         if (valueArgumentCount == 0)
@@ -1499,21 +1498,24 @@ bool AreOwnerCommandArgumentsAllowed(
         return false;
     }
 
-    if (StrEqual(operation, "sv_password"))
+    bool isJoinPassword = StrEqual(operation, "sv_password");
+    if (isJoinPassword || StrEqual(operation, "tv_password"))
     {
         if (valueArgumentCount == 0)
             return true;
 
-        // An empty password would open the server to everyone.
+        // An empty password would open the server, or SourceTV, to everyone.
         char password[MAX_OWNER_COMMAND_LINE];
         GetOwnerCommandRawValue(commandLine, password, sizeof(password));
         int length = strlen(password);
-        if (length > 0 && length <= MAX_OWNER_JOIN_PASSWORD_LENGTH && StrContains(password, "\"") == -1)
+        if (length > 0 && length <= MAX_OWNER_PASSWORD_LENGTH && StrContains(password, "\"") == -1)
             return true;
         Format(
             message, messageSize,
-            "sv_password must be set to 1-%d characters without quotes; the server cannot be left open.",
-            MAX_OWNER_JOIN_PASSWORD_LENGTH
+            "%s must be set to 1-%d characters without quotes; %s cannot be left open.",
+            operation,
+            MAX_OWNER_PASSWORD_LENGTH,
+            isJoinPassword ? "the server" : "SourceTV"
         );
         return false;
     }

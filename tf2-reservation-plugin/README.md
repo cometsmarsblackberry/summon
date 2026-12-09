@@ -274,8 +274,10 @@ Owner-command execution has the following safeguards:
   one existing `cfg/*.txt` file without path traversal.
 - `kickid` takes a user ID from `status` or a SteamID, and refuses SourceTV's
   user ID. `kickall` leaves SourceTV connected.
-- `sv_password` can be read or set to 1 to 64 characters without quotes, but
-  not cleared. The reservation page shows the new password within seconds.
+- `sv_password` and `tv_password` can be read or set to 1 to 64 characters
+  without quotes, but not cleared, so neither the server nor SourceTV can be
+  left open. The reservation page shows a new password within seconds.
+  Spectators already watching SourceTV stay connected.
 - `log` only turns logging on.
 - `logaddress_add` takes one public IPv4 address or host name, and a port.
   Private, loopback, and reserved addresses are refused, and at most four
@@ -297,9 +299,9 @@ Owner-command execution has the following safeguards:
   Log packets come from the server's own address, which stays hidden when
   players connect through Steam's relays.
 - `hostname`, `maxplayers`, `status`, `users`, `logaddress_list`,
-  `logaddress_delall`, `tv_port`, `tv_password`, and `tv_status` take no
-  arguments, so the server's name, player limit, and SourceTV details can be
-  read but not changed. `users` lists slots, user
+  `logaddress_delall`, `tv_port`, and `tv_status` take no arguments, so the
+  server's name, player limit, and SourceTV port and status can be read but
+  not changed. `users` lists slots, user
   IDs, and names, without addresses. `status` output has every IPv4 address
   replaced with `0.0.0.0`, including the server's own, which owners do not
   otherwise see when players connect through Steam's relays. In game, the
