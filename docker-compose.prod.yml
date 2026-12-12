@@ -25,7 +25,7 @@ services:
       start_period: 10s
 
   caddy:
-    image: ${CADDY_IMAGE:-caddy:2.11.4-alpine}
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
     environment:
       ORIGIN_HOSTNAME: ${ORIGIN_HOSTNAME:-${BASE_URL}}
     ports:
