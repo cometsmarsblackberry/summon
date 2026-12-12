@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
@@ -1933,7 +1934,7 @@ async def report_upload_link(
     if body.type == "demo" and not is_allowed_upload_url(url, body.type):
         raise HTTPException(status_code=400, detail="Invalid demos.tf URL")
 
-    from app.models.upload_link import UploadLink, UploadType
+    from app.models.upload_link import UploadLink, UploadType, upload_link_identity
 
     async with async_session_maker() as db:
         result = await db.execute(
@@ -1957,7 +1958,8 @@ async def report_upload_link(
             )
             return UploadLinkResponse(success=True)
 
-        # Deduplicate by external_id and type
+        # Skip the summary request on retries. Concurrent reports can both
+        # pass this check, so the insert below must handle a conflict too.
         existing = await db.execute(
             select(UploadLink).where(
                 UploadLink.reservation_id == reservation.id,
@@ -1970,15 +1972,17 @@ async def report_upload_link(
 
         title = await fetch_duel_title(mge_log_id) if mge_log_id is not None else None
 
-        upload_link = UploadLink(
+        statement = sqlite_insert(UploadLink).values(
             reservation_id=reservation.id,
             type=UploadType(body.type),
             external_id=external_id,
             url=url,
             title=title,
-        )
-        db.add(upload_link)
+        ).on_conflict_do_nothing(index_elements=upload_link_identity.columns)
+        result = await db.execute(statement)
         await db.commit()
+        if not result.rowcount:
+            return UploadLinkResponse(success=True)
 
         logger.info(
             f"Upload link reported for reservation #{reservation_number}: "

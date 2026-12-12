@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -6,10 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.database import Base
+from app.database import Base, _create_and_migrate
 from app.models import Reservation, ReservationStatus
 from app.models.upload_link import UploadLink, UploadType
 from app.routers import internal, reservations
@@ -216,6 +218,52 @@ class ReportMGELogTests(unittest.IsolatedAsyncioTestCase):
         _, fetch = await self.report("https://logs.example.test/12")
         fetch.assert_not_awaited()
         self.assertEqual(1, len(await self.links()))
+
+    async def test_simultaneous_reports_both_succeed_and_store_one_link(self):
+        # Both requests must pass the initial lookup before either can insert.
+        barrier = asyncio.Barrier(2)
+
+        async def fetch_title(log_id):
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return "Alice 20–15 Bob"
+
+        body = internal.UploadLinkRequest(type="mge_log", external_id="match", url=f"{SITE}/12")
+        with (
+            patch.object(mge_logs, "get_settings", return_value=settings()),
+            patch.object(internal, "async_session_maker", self.sessions),
+            patch.object(internal, "validate_reservation_api_key", AsyncMock(return_value=True)),
+            patch.object(internal, "fetch_duel_title", fetch_title),
+        ):
+            responses = await asyncio.gather(
+                internal.report_upload_link(401, body, x_api_key="key"),
+                internal.report_upload_link(401, body, x_api_key="key"),
+            )
+        self.assertTrue(all(response.success for response in responses))
+        [link] = await self.links()
+        self.assertEqual("Alice 20–15 Bob", link.title)
+
+    async def test_migration_deduplicates_only_matching_uploads_and_is_repeatable(self):
+        async with self.engine.begin() as conn:
+            await conn.execute(text("DROP INDEX uq_upload_links_reservation_type_external_id"))
+            await conn.execute(text("""
+                INSERT INTO upload_links (id, reservation_id, type, external_id, url, title) VALUES
+                    (1, 401, 'MGE_LOG', 'match', 'url', NULL),
+                    (2, 401, 'MGE_LOG', 'match', 'url', 'Duel'),
+                    (3, 401, 'MGE_LOG', 'match', 'url', 'Duel'),
+                    (4, 401, 'LOG', 'match', 'log', NULL),
+                    (5, 402, 'MGE_LOG', 'match', 'other', NULL),
+                    (6, 401, 'MGE_LOG', 'another', 'another', NULL)
+            """))
+            await _create_and_migrate(conn)
+            await _create_and_migrate(conn)
+
+        self.assertEqual([2, 4, 5, 6], sorted(link.id for link in await self.links()))
+        with self.assertRaises(IntegrityError):
+            async with self.engine.begin() as conn:
+                await conn.execute(text("""
+                    INSERT INTO upload_links (reservation_id, type, external_id, url)
+                    VALUES (401, 'MGE_LOG', 'match', 'url')
+                """))
 
     async def test_stores_the_link_when_the_site_gives_no_title(self):
         await self.report("https://logs.example.test/12", title=None)

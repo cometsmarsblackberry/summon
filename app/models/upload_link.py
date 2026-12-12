@@ -2,7 +2,7 @@
 
 import enum
 from datetime import datetime
-from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -39,3 +39,10 @@ class UploadLink(Base):
 
     def __repr__(self) -> str:
         return f"<UploadLink {self.type.value}:{self.external_id}>"
+
+
+upload_link_identity = Index(
+    "uq_upload_links_reservation_type_external_id",
+    UploadLink.reservation_id, UploadLink.type, UploadLink.external_id,
+    unique=True,
+)

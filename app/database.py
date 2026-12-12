@@ -109,6 +109,7 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_add_column(conn, "reservations", "enable_demos_tf_upload", "BOOLEAN DEFAULT 1")
     await _migrate_add_column(conn, "reservations", "enable_mge_logs_upload", "BOOLEAN DEFAULT 1")
     await _migrate_add_column(conn, "upload_links", "title", "VARCHAR(200)")
+    await _migrate_upload_link_identity(conn)
     await _migrate_add_column(conn, "users", "ban_reason", "VARCHAR(255)")
     await _migrate_add_column(conn, "reservations", "plugin_api_key", "VARCHAR(64) DEFAULT ''")
     await _migrate_add_column(conn, "users", "deleted_at", "DATETIME")
@@ -263,6 +264,24 @@ async def _correct_sdr_source_tv_ports(conn) -> None:
         "WHERE sdr_ip LIKE '169.254.%' AND sdr_port BETWEEN 1 AND 65534 "
         "AND (sdr_tv_port IS NULL OR sdr_tv_port != sdr_port + 1)"
     ))
+
+
+async def _migrate_upload_link_identity(conn) -> None:
+    """Collapse duplicate callbacks before enforcing one link per upload."""
+    from app.models.upload_link import upload_link_identity
+
+    indexes = await conn.run_sync(lambda sync: inspect(sync).get_indexes("upload_links"))
+    if any(index["name"] == upload_link_identity.name and index["unique"] for index in indexes):
+        return
+
+    # Prefer the first report with a title if a concurrent summary fetch failed.
+    await conn.execute(text("""
+        DELETE FROM upload_links WHERE id NOT IN (
+            SELECT COALESCE(MIN(CASE WHEN title IS NOT NULL THEN id END), MIN(id))
+            FROM upload_links GROUP BY reservation_id, type, external_id
+        )
+    """))
+    await conn.execute(CreateIndex(upload_link_identity, if_not_exists=True))
 
 
 async def _migrate_create_indexes(conn) -> None:
