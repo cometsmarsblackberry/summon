@@ -1,4 +1,7 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -58,6 +61,16 @@ class CacheControlTests(unittest.TestCase):
         self.assertEqual("no-store", response.headers["cache-control"])
 
     def test_mutable_bootstrap_assets_are_not_cacheable(self):
+        # Fall back to a fixture when Docker hasn't built the agent.
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        (Path(directory) / "tf2-agent").write_bytes(b"test agent binary")
+        static = next(
+            route.app for route in app.routes if getattr(route, "name", None) == "static"
+        )
+        self.enterContext(patch.object(
+            static, "all_directories", [*static.all_directories, directory],
+        ))
+
         for path in ("/static/install-instant-host.sh", "/static/tf2-agent"):
             with self.subTest(path=path):
                 response = self.client.head(path)

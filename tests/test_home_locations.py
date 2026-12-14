@@ -5,9 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from fastapi import Request
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
+from app.main import app
 from app.models import Reservation, ReservationStatus
 from app.models.user import User
 from app.routers import pages
@@ -59,6 +61,7 @@ class RecentLocationsTests(unittest.IsolatedAsyncioTestCase):
 
 class HomeRecentLocationsTests(unittest.IsolatedAsyncioTestCase):
     async def render_home(self, user, recent):
+        request = Request({"type": "http", "app": app, "method": "GET", "path": "/"})
         locations = [
             SimpleNamespace(code=code, city=code, provider="vultr",
                             provider_region=None, ping_url=None)
@@ -76,7 +79,7 @@ class HomeRecentLocationsTests(unittest.IsolatedAsyncioTestCase):
             patch("app.services.settings.get_reservation_settings", AsyncMock(return_value={})),
             patch.object(pages.templates, "TemplateResponse", return_value="home") as render,
         ):
-            await pages.home(request=SimpleNamespace(), db=object())
+            await pages.home(request=request, db=object())
         return render.call_args.args[2], recent_lookup
 
     async def test_recent_locations_skip_disabled_and_are_capped(self):

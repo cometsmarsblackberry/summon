@@ -1,15 +1,26 @@
 import base64
 import hashlib
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.services import orchestrator
 
 
 class AgentBootstrapTests(unittest.TestCase):
+    AGENT_BYTES = b"test agent binary"
+
     def _ignition_units(self) -> dict[str, dict]:
+        # Docker builds the agent. Exercise the real digest calculation on a fixture.
+        agent = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tf2-agent"
+        agent.write_bytes(self.AGENT_BYTES)
+        self.enterContext(patch.object(orchestrator, "_AGENT_BINARY_PATH", agent))
+        orchestrator._agent_binary_sha256.cache_clear()
+        self.addCleanup(orchestrator._agent_binary_sha256.cache_clear)
+
         encoded = orchestrator.generate_ignition_config(
             instance_id="instance-id",
             auth_token="auth-token",
@@ -21,7 +32,7 @@ class AgentBootstrapTests(unittest.TestCase):
     def test_fcos_download_fails_on_http_errors_and_retries_indefinitely(self):
         agent_unit = self._ignition_units()["tf2-agent.service"]["contents"]
 
-        digest = hashlib.sha256(Path("static/tf2-agent").read_bytes()).hexdigest()
+        digest = hashlib.sha256(self.AGENT_BYTES).hexdigest()
         self.assertIn("StartLimitIntervalSec=0", agent_unit)
         self.assertIn("Environment=AGENT_MODE=cloud", agent_unit)
         self.assertIn("/usr/bin/curl --fail --location", agent_unit)

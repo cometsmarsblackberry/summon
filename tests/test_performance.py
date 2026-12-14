@@ -4,10 +4,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fastapi import Response
+from fastapi import Request, Response
 
 from app.database import engine
-from app.main import _templates
+from app.main import _templates, app
 from app.models.reservation import Reservation
 from app.routers import admin, motd, pages, status
 from app.routers.internal import (
@@ -65,7 +65,7 @@ class StatusCacheTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_homepage_uses_shared_status_snapshot(self):
-        request = SimpleNamespace()
+        request = Request({"type": "http", "app": app, "method": "GET", "path": "/"})
         db = SimpleNamespace(
             execute=AsyncMock(
                 return_value=SimpleNamespace(
