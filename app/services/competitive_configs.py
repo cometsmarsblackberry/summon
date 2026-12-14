@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 ALLOWED_PREFIXES = (
     "rgl_", "etf2l_", "fbtf_", "tfarena_", "ultitrio_", "ozfortress_", "cltf2_", "afc_", "af_",
-    "1v1mge", "2v2mge", "kotf",
+    "1v1mge", "2v2mge", "mge_unrestricted", "kotf",
 )
 _SKIP_SUFFIXES = ("_base", "_custom", "_common")
 
@@ -44,6 +44,10 @@ _FORMAT_MAP: list[tuple[str, str, str]] = [
     # The MGE configs are named after their format, without a league prefix.
     ("1v1mge", "MGE", "1v1"),
     ("2v2mge", "MGE", "2v2"),
+    # tf2-summon's own MGE config has no whitelist or class limits. It suits
+    # 1v1 and 2v2 arenas alike, so it is listed under RGL's label for configs
+    # without restrictions.
+    ("mge_unrestricted", "MGE", "No Restriction"),
     # The King of the Flag config has no league prefix either. It allows two
     # soldiers per team.
     ("kotf", "KOTF", "2v2"),

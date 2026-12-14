@@ -92,7 +92,7 @@ start with one of these prefixes:
 
 ```text
 rgl_  etf2l_  fbtf_  tfarena_  ultitrio_  ozfortress_  cltf2_  afc_  af_
-1v1mge  2v2mge  kotf
+1v1mge  2v2mge  mge_unrestricted  kotf
 ```
 
 The special `summon_reset` config resets the server to its defaults and

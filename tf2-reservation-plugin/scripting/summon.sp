@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.22"
+#define PLUGIN_VERSION "1.6.23"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -3601,6 +3601,7 @@ static const char g_sConfigPrefixes[][][] = {
     { "af_", "AsiaFortress" },
     { "1v1mge", "MGE" },
     { "2v2mge", "MGE" },
+    { "mge_unrestricted", "MGE" },
     { "kotf", "KOTF" }
 };
 
