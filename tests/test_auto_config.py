@@ -43,6 +43,12 @@ def plugin_table(name: str) -> list[tuple[str, ...]]:
     ]
 
 
+def plugin_function(name: str) -> str:
+    source = PLUGIN.read_text(encoding="utf-8")
+    body = source[source.index(f"\nvoid {name}("):]
+    return body[:body.index("\n}\n")]
+
+
 class AutoConfigLeagueTests(unittest.TestCase):
     def test_league_follows_the_region(self):
         cases = [
@@ -122,6 +128,25 @@ class PluginAutoConfigTableTests(unittest.TestCase):
             for kind in ("6v6_cp", "6v6_koth", "hl_cp", "hl_koth", "hl_stopwatch"):
                 with self.subTest(league=league, kind=kind):
                     self.assertIn((league, kind), kinds)
+
+
+class PluginConfigLoadTests(unittest.TestCase):
+    def test_servercfgfile_is_reset_before_each_config(self):
+        # The engine runs servercfgfile after every map change. RGL and MGE
+        # configs set it to their own name and ETF2L configs do not, so
+        # without the reset an ETF2L config loaded after 1v1mge would be
+        # replaced by 1v1mge at the next map.
+        body = plugin_function("ExecuteConfig")
+        reset = body.index('ServerCommand("servercfgfile server.cfg");')
+        load = body.index('ServerCommand("exec %s", cfgFile);')
+        self.assertLess(reset, load)
+
+    def test_configs_load_only_through_execute_config(self):
+        # !config, the menus, exec through !command, the web panel's
+        # sm_config, and Auto all load configs here, so each gets the reset.
+        source = PLUGIN.read_text(encoding="utf-8")
+        self.assertEqual(1, len(re.findall(r'Command(?:Ex)?\([^;]*"exec ', source)))
+        self.assertIn('ServerCommand("exec %s", cfgFile);', plugin_function("ExecuteConfig"))
 
 
 class CreateAutoReservationTests(unittest.IsolatedAsyncioTestCase):

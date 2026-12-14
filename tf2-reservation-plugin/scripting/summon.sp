@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.23"
+#define PLUGIN_VERSION "1.6.24"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -3894,6 +3894,12 @@ void ExecuteConfig(const char[] cfgFile)
         }
     }
 
+    // The engine runs servercfgfile after every map change. Some configs,
+    // such as RGL's and the MGE ones, set it to their own name to run again;
+    // the others leave it alone. Without this reset, the next map would run
+    // the last such config over a later one that does not set it. Queued, so
+    // it stays in order with a config still waiting to run.
+    ServerCommand("servercfgfile server.cfg");
     ServerCommand("exec %s", cfgFile);
 
     if (restartGame)

@@ -134,6 +134,16 @@ at boot, the web panel, `!config`, the menus, or `exec` through `!command`. It
 shows as `none` before any config is loaded and after `summon_reset`. A config
 executed with the native `exec` from the server console is not tracked.
 
+After every map change the engine runs the config that `servercfgfile` names,
+`server.cfg` by default. The RGL, MGE, CLTF2, and TFArena configs set it to
+their own name, so they run again on each map. Other configs, such as the
+ETF2L ones, leave it alone, and their settings keep their values across map
+changes. Before loading any config, Summon sets `servercfgfile` back to
+`server.cfg`, so it names only the current config or `server.cfg`. Without
+that, loading `etf2l_6v6_5cp` after `1v1mge` would leave `1v1mge` to run again
+at the next map, over the ETF2L settings, while Summon still reported
+`etf2l_6v6_5cp`.
+
 A config stays loaded when the map changes, so it can end up on a map of
 another game mode. When the current config is named for one mode (`5cp`,
 `3cp`, `koth`, `stopwatch`, `plr`, or `ctf`) and the map plays another, Summon says so
