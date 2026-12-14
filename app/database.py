@@ -99,6 +99,7 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_add_column(conn, "users", "profile_public", "BOOLEAN")
     await _migrate_add_column(conn, "users", "steam_data_updated_at", "DATETIME")
     await _migrate_add_column(conn, "reservations", "provision_attempts", "INTEGER DEFAULT 0")
+    await _migrate_add_column(conn, "reservations", "cloud_retry_pending", "BOOLEAN NOT NULL DEFAULT 0")
     await _migrate_add_column(conn, "reservations", "enable_direct_connect", "BOOLEAN DEFAULT 0")
     await _migrate_add_column(conn, "reservations", "enable_rcon", "BOOLEAN DEFAULT 0")
     await _migrate_add_column(conn, "reservations", "owner_rcon_password", "VARCHAR(32)")
@@ -116,6 +117,8 @@ async def _create_and_migrate(conn) -> None:
     # Provider priority: track which provider created each instance
     await _migrate_add_column(conn, "cloud_instances", "provider_code", "VARCHAR(32)")
     await _migrate_add_column(conn, "cloud_instances", "provider_region", "VARCHAR(32)")
+    # Existing VMs may already have connected before this version started.
+    await _migrate_add_column(conn, "cloud_instances", "agent_connect_deadline", "DATETIME")
     # Track actual end time for accurate daily hours calculation
     await _migrate_add_column(conn, "reservations", "ended_at", "DATETIME")
     # Why the reservation ended, shown on its page afterwards

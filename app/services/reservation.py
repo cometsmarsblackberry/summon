@@ -144,6 +144,7 @@ async def end_reservation(
         raise ValueError(f"Cannot end reservation in status {reservation.status}")
     
     reservation.status = status
+    reservation.cloud_retry_pending = False
     reservation.ended_at = datetime.now(timezone.utc)
     reservation.end_reason = end_reason
     await db.commit()

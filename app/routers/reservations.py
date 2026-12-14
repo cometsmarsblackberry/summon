@@ -281,8 +281,11 @@ async def provision_reservation_background(
     If the reservation is cancelled (ENDED) during provisioning, the loop exits.
     """
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+    from sqlalchemy.pool import NullPool
 
-    engine = create_async_engine(db_url)
+    # This engine belongs to one background job. Don't retain idle
+    # connections after the attempt or during the retry delay.
+    engine = create_async_engine(db_url, poolclass=NullPool)
     async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     while True:
@@ -292,6 +295,14 @@ async def provision_reservation_background(
                 return
             # Exit if reservation moved to a terminal or non-provisionable state
             if reservation.status not in (ReservationStatus.PENDING, ReservationStatus.PROVISIONING):
+                return
+            # A queued retry can outlive the reservation during the delay
+            # or while the backend is offline.
+            if (
+                reservation.cloud_retry_pending
+                and reservation.ends_at <= datetime.now(timezone.utc).replace(tzinfo=None)
+            ):
+                await end_reservation(reservation, db, end_reason=EndReason.EXPIRED)
                 return
 
             result = await provision_reservation_runtime(reservation, db)

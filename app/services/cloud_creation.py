@@ -13,6 +13,10 @@ from app.services.cloud_provider import CloudInstanceData, CloudProvider
 
 logger = logging.getLogger(__name__)
 
+# Count from registration, when the backend can first authenticate the agent.
+# A recovered Vultr create may already be several minutes old at this point.
+AGENT_CONNECT_TIMEOUT = timedelta(minutes=4)
+
 
 async def record_created_instance(
     attempt: CloudCreationAttempt, cloud: CloudInstanceData, db: AsyncSession,
@@ -58,6 +62,7 @@ async def record_created_instance(
         ip_address=cloud.main_ip if cloud.main_ip != "0.0.0.0" else None,
         status=cloud.status,
         created_at=created,
+        agent_connect_deadline=now + AGENT_CONNECT_TIMEOUT if provisionable else None,
         current_reservation_id=reservation.id if provisionable else None,
         # Late results for cancelled/failed/expired reservations enter cleanup
         # immediately; their agent must never be given a live reservation.

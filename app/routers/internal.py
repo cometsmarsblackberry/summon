@@ -10,13 +10,13 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.database import async_session_maker
-from app.models.reservation import EndReason, Reservation, ReservationStatus
+from app.models.reservation import EndReason, Reservation, ReservationStatus, RuntimeKind
 from app.models.instance import CloudInstance
 from app.models.instant import InstantAssignment, InstantHost, InstantSlot
 from app.utils.upload_links import is_allowed_upload_url
@@ -67,6 +67,7 @@ competitive_configs: dict[str, dict] = {}
 
 # Public IP lookups started when a booting agent connects.
 public_ip_tasks: set[asyncio.Task] = set()
+cloud_retry_tasks: set[asyncio.Task] = set()
 
 # Persistent-host connections and per-assignment observations. Host-wide and
 # container stats stay separate so shared load is never presented as a single
@@ -305,8 +306,25 @@ async def agent_websocket(
         if not instance or not hmac.compare_digest(instance.auth_token, token):
             await websocket.close(code=4003, reason="Invalid token")
             return
-    
-    await websocket.accept()
+
+        await websocket.accept()
+        if instance.agent_connect_deadline is not None:
+            # Race the timeout on the same row. If it retired this VM while
+            # accept() was in flight, never send the reservation credentials.
+            connected = await db.execute(
+                update(CloudInstance)
+                .where(
+                    CloudInstance.id == instance.id,
+                    CloudInstance.instance_id == instance_id,
+                    CloudInstance.agent_connect_deadline.is_not(None),
+                )
+                .values(agent_connect_deadline=None)
+            )
+            if connected.rowcount != 1:
+                await websocket.close(code=4003, reason="Instance no longer waiting")
+                return
+            await db.commit()
+
     connected_agents[instance_id] = websocket
     ws_id = id(websocket)
     agent_instance_ids[ws_id] = instance_id  # Track effective instance_id
@@ -1512,13 +1530,43 @@ async def handle_server_ready(instance_id: str, data: dict):
         logger.info(f"Reservation #{reservation.reservation_number} is now active at {connect_ip}:{connect_port}")
 
 
-async def handle_boot_failed(instance_id: str, error_message: str):
-    """Handle boot failure from agent — destroy instance and retry or fail."""
-    logger.error(f"Boot failed for {instance_id}: {error_message}")
+async def fail_stalled_cloud_starts() -> int:
+    """Retry new cloud VMs whose agent never made its first connection."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with async_session_maker() as db:
+        candidates = (await db.scalars(
+            select(CloudInstance.instance_id)
+            .join(Reservation, CloudInstance.current_reservation_id == Reservation.id)
+            .where(
+                CloudInstance.agent_connect_deadline <= now,
+                CloudInstance.is_available.is_(False),
+                Reservation.instance_id == CloudInstance.id,
+                Reservation.runtime_kind == RuntimeKind.CLOUD,
+                Reservation.status == ReservationStatus.PROVISIONING,
+                Reservation.started_at.is_(None),
+            )
+        )).all()
+
+    failed = 0
+    for instance_id in candidates:
+        try:
+            if await handle_boot_failed(
+                instance_id, "Initial agent connection timed out", connect_timeout=True,
+            ):
+                failed += 1
+        except Exception:
+            logger.exception("Could not process agent connection timeout for %s", instance_id)
+    return failed
+
+
+async def handle_boot_failed(
+    instance_id: str, error_message: str, *, connect_timeout: bool = False,
+) -> bool:
+    """Retire the current VM and apply the same attempt limit to both failure paths."""
+    from app.services.failure_messages import public_failure_reason
+    from app.services.orchestrator import cloud_instance_lock, destroy_instance
 
     async with async_session_maker() as db:
-        # Find the reservation the instance currently serves (match PROVISIONING
-        # or ENDED). Earlier reservations of a reused instance also reference it.
         result = await db.execute(
             select(Reservation, CloudInstance)
             .join(CloudInstance, CloudInstance.current_reservation_id == Reservation.id)
@@ -1526,89 +1574,91 @@ async def handle_boot_failed(instance_id: str, error_message: str):
             .where(Reservation.status.in_([ReservationStatus.PROVISIONING, ReservationStatus.ENDED]))
         )
         row = result.first()
-
         if not row:
-            return
+            return False
 
         reservation, cloud_instance = row
         cloud_id = cloud_instance.id
-
         if reservation.status == ReservationStatus.ENDED:
-            # Cancelled reservation — just destroy, no retry, no status change
-            from app.services.orchestrator import cloud_instance_lock, destroy_instance
+            # Leave cancelled boots to the existing handover/billing policy.
+            # An agent that actually reports failure can be removed immediately.
+            if connect_timeout:
+                return False
             async with cloud_instance_lock(cloud_id):
-                # The boot may have been handed to another reservation since the lookup.
                 current_reservation_id = (await db.execute(
                     select(CloudInstance.current_reservation_id)
                     .where(CloudInstance.id == cloud_id)
                 )).scalar_one_or_none()
                 if current_reservation_id != reservation.id:
-                    return
-                logger.info(f"Boot failed on cancelled reservation #{reservation.reservation_number}, destroying instance {cloud_id}")
-                await destroy_instance(cloud_id, db)
-            return
+                    return False
+                logger.info("Boot failed on cancelled reservation #%s, destroying instance %s",
+                            reservation.reservation_number, cloud_id)
+                return await destroy_instance(cloud_id, db)
 
-        # PROVISIONING — check if we can retry
-        if reservation.provision_attempts < settings.max_provision_attempts:
-            # Destroy the failed instance and clear instance_id for retry
-            logger.info(f"Boot failed for reservation #{reservation.reservation_number} "
-                        f"(attempt {reservation.provision_attempts}/{settings.max_provision_attempts}), scheduling retry")
-            try:
-                from app.services.cloud_provider import get_cloud_client
-                from app.models.instance import EnabledLocation
-                loc_result = await db.execute(
-                    select(EnabledLocation).where(EnabledLocation.code == reservation.location)
-                )
-                loc = loc_result.scalar_one_or_none()
-                provider_code = loc.provider if loc else "vultr"
-                client = get_cloud_client(provider_code)
-                if client:
-                    await client.destroy_instance(cloud_id, region=loc.provider_region if loc else None)
-                    await db.delete(cloud_instance)
-            except Exception as e:
-                logger.error(f"Failed to destroy instance {cloud_id}: {e}")
-                # Still try to clean up DB record
-                await db.delete(cloud_instance)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        # Claim this exact boot before contacting the provider. A handshake,
+        # handover, cancellation or second timeout may have won since the scan.
+        claim = update(CloudInstance).where(
+            CloudInstance.id == cloud_id,
+            CloudInstance.instance_id == instance_id,
+            CloudInstance.current_reservation_id == reservation.id,
+            CloudInstance.is_available.is_(False),
+        )
+        booking = update(Reservation).where(
+            Reservation.id == reservation.id,
+            Reservation.instance_id == cloud_id,
+            Reservation.status == ReservationStatus.PROVISIONING,
+            Reservation.runtime_kind == RuntimeKind.CLOUD,
+        )
+        if connect_timeout:
+            claim = claim.where(CloudInstance.agent_connect_deadline <= now)
+            booking = booking.where(Reservation.started_at.is_(None))
 
-            reservation.instance_id = None
-            await db.commit()
+        # Invalidate late connections and keep the provider ID for cleanup if
+        # deletion fails. This VM must never be offered to the warm pool.
+        retired = await db.execute(claim.values(
+            current_reservation_id=None, auth_token="", agent_connect_deadline=None,
+            billing_hour_ends_at=now,
+        ))
+        if retired.rowcount != 1:
+            return False
 
-            # Schedule retry after delay
-            asyncio.create_task(retry_provision_after_boot_failure(reservation.id))
+        retry = False
+        if reservation.ends_at <= now:
+            booking = booking.values(
+                status=ReservationStatus.ENDED, ended_at=now, end_reason=EndReason.EXPIRED,
+            )
+        elif reservation.provision_attempts >= settings.max_provision_attempts:
+            booking = booking.values(
+                status=ReservationStatus.FAILED,
+                failure_reason=public_failure_reason(
+                    ReservationStatus.FAILED, reservation.provision_attempts,
+                ),
+            )
         else:
-            # Max attempts exhausted
-            from app.services.failure_messages import public_failure_reason
+            booking = booking.values(instance_id=None, cloud_retry_pending=True)
+            retry = True
 
-            logger.error(
-                "Reservation #%s boot failed after %s attempts: %s",
-                reservation.reservation_number,
-                reservation.provision_attempts,
-                error_message or "Unknown error",
-            )
-            reservation.status = ReservationStatus.FAILED
-            reservation.failure_reason = public_failure_reason(
-                reservation.status,
-                reservation.provision_attempts,
-            )
-            await db.commit()
-            logger.info(f"Reservation #{reservation.reservation_number} marked as failed (max attempts exhausted)")
+        if (await db.execute(booking)).rowcount != 1:
+            # Session close rolls back the instance claim as well.
+            return False
+        await db.commit()
+        logger.warning(
+            "Boot failed for reservation #%s on %s (attempt %s/%s, retry=%s): %s",
+            reservation.reservation_number, instance_id, reservation.provision_attempts,
+            settings.max_provision_attempts, retry, error_message,
+        )
 
-            # Destroy the instance
-            try:
-                from app.services.cloud_provider import get_cloud_client
-                from app.models.instance import EnabledLocation
-                loc_result = await db.execute(
-                    select(EnabledLocation).where(EnabledLocation.code == reservation.location)
-                )
-                loc = loc_result.scalar_one_or_none()
-                provider_code = loc.provider if loc else "vultr"
-                client = get_cloud_client(provider_code)
-                if client:
-                    await client.destroy_instance(cloud_id, region=loc.provider_region if loc else None)
-                    await db.delete(cloud_instance)
-                    await db.commit()
-            except Exception as e:
-                logger.error(f"Failed to destroy instance {cloud_id}: {e}")
+        try:
+            await destroy_instance(cloud_id, db)
+        except Exception:
+            logger.exception("Failed to destroy %s, leaving it for cleanup", cloud_id)
+
+        if retry:
+            task = asyncio.create_task(retry_provision_after_boot_failure(reservation.id))
+            cloud_retry_tasks.add(task)
+            task.add_done_callback(cloud_retry_tasks.discard)
+        return True
 
 
 async def retry_provision_after_boot_failure(reservation_id: int):

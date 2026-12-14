@@ -104,10 +104,8 @@ async def lifespan(app: FastAPI):
     from app.services.timer import restore_expiry_timers
     await restore_expiry_timers()
 
-    # A process can stop after an Instant failure commits its cloud-fallback
-    # decision but before the detached provider worker starts. Resume only
-    # those history-backed, instance-less fallbacks; ordinary cloud
-    # provisioning remains on its existing path and is never duplicated.
+    # A process can stop between retiring a failed VM (or falling back from
+    # Instant) and starting its replacement. Only resume known pending work.
     from app.models.instant import InstantAssignment
     from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
     from app.routers.reservations import provision_reservation_background
@@ -116,11 +114,12 @@ async def lifespan(app: FastAPI):
     async with async_session_maker() as db:
         fallback_rows = await db.execute(
             select(Reservation.id)
-            .join(
+            .outerjoin(
                 InstantAssignment,
                 InstantAssignment.reservation_id == Reservation.id,
             )
             .where(
+                InstantAssignment.id.is_not(None) | Reservation.cloud_retry_pending.is_(True),
                 Reservation.runtime_kind == RuntimeKind.CLOUD,
                 Reservation.instance_id.is_(None),
                 Reservation.status.in_((
@@ -139,7 +138,7 @@ async def lifespan(app: FastAPI):
         task.add_done_callback(fallback_recovery_tasks.discard)
     if fallback_ids:
         logger.info(
-            "Resumed %s interrupted Instant-to-cloud fallback(s)",
+            "Resumed %s interrupted cloud fallback(s) or boot retries",
             len(fallback_ids),
         )
 
@@ -261,6 +260,18 @@ async def lifespan(app: FastAPI):
     
     cleanup_task = asyncio.create_task(cleanup_loop())
 
+    async def cloud_agent_deadline_loop():
+        # Provider deletion can be slow. Keep it independent of Instant
+        # heartbeats and the less frequent billing cleanup loop.
+        while True:
+            try:
+                await internal.fail_stalled_cloud_starts()
+            except Exception:
+                logger.exception("Cloud agent connection deadline check failed")
+            await asyncio.sleep(10)
+
+    cloud_agent_task = asyncio.create_task(cloud_agent_deadline_loop())
+
     async def instant_heartbeat_loop():
         """Persist the 30-second offline transition and the Instant start deadline
         independently of cloud cleanup."""
@@ -310,6 +321,12 @@ async def lifespan(app: FastAPI):
         task.cancel()
     if fallback_recovery_tasks:
         await asyncio.gather(*fallback_recovery_tasks, return_exceptions=True)
+    cloud_agent_task.cancel()
+    await asyncio.gather(cloud_agent_task, return_exceptions=True)
+    retries = list(internal.cloud_retry_tasks)
+    for task in retries:
+        task.cancel()
+    await asyncio.gather(*retries, return_exceptions=True)
     instant_heartbeat_task.cancel()
     try:
         await instant_heartbeat_task

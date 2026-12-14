@@ -302,7 +302,7 @@ class BootHandoverTests(CloudInstanceTestCase):
         client = SimpleNamespace(destroy_instance=AsyncMock())
 
         with (patch.object(internal, "async_session_maker", self.sessions),
-              patch("app.services.cloud_provider.get_cloud_client", return_value=client),
+              patch.object(orchestrator, "get_cloud_client", return_value=client),
               patch.object(internal, "retry_provision_after_boot_failure", AsyncMock()) as retry):
             await internal.handle_boot_failed(instance.instance_id, "podman pull stalled")
             await asyncio.sleep(0)

@@ -137,6 +137,8 @@ class Reservation(Base):
     )
     failure_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
     provision_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    # A failed VM has been retired, but its replacement attempt hasn't begun.
+    cloud_retry_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     
     # SDR (Steam Datagram Relay) connection info - what players connect to
     sdr_ip: Mapped[str | None] = mapped_column(String(15), nullable=True)

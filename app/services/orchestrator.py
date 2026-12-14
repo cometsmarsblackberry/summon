@@ -20,7 +20,9 @@ from app.config import get_settings
 from app.models.instance import CloudCreationAttempt, CloudInstance, EnabledLocation, LocationProvider, Provider
 from app.models.reservation import EndReason, Reservation, ReservationStatus
 from app.services.cloud_provider import get_cloud_client, CloudProviderError, CloudCreationUncertain
-from app.services.cloud_creation import reconcile_creation_attempt, record_created_instance
+from app.services.cloud_creation import (
+    AGENT_CONNECT_TIMEOUT, reconcile_creation_attempt, record_created_instance,
+)
 from app.services.competitive_configs import startup_config_file
 from app.services.failure_messages import public_failure_reason
 from app.services.mge_logs import mge_logs_upload_url
@@ -407,6 +409,7 @@ async def provision_instance_for_reservation(
 
     # Update reservation status and increment attempt counter
     reservation.status = ReservationStatus.PROVISIONING
+    reservation.cloud_retry_pending = False
     reservation.provision_attempts += 1
     await db.commit()
 
@@ -588,6 +591,7 @@ async def _reuse_warm_instance(
             current_reservation_id=reservation.id,
             auth_token=auth_token,
             instance_id=instance_id,
+            agent_connect_deadline=None,
             billing_hour_ends_at=new_billing_end,
         )
         .execution_options(synchronize_session=False)
@@ -734,7 +738,7 @@ async def _create_new_instance(
 
     cloud_instance_data = await client.create_instance(**create_kwargs)
 
-    billing_hour_ends = datetime.now(timezone.utc) + timedelta(hours=1)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     cloud_instance = CloudInstance(
         id=cloud_instance_data.id,
@@ -747,7 +751,8 @@ async def _create_new_instance(
         status=cloud_instance_data.status,
         auth_token=auth_token,
         current_reservation_id=reservation.id,
-        billing_hour_ends_at=billing_hour_ends,
+        agent_connect_deadline=now + AGENT_CONNECT_TIMEOUT,
+        billing_hour_ends_at=now + timedelta(hours=1),
     )
     db.add(cloud_instance)
     reservation.instance_id = cloud_instance_data.id
@@ -1096,9 +1101,8 @@ async def cleanup_expired_instances() -> int:
     from app.database import async_session_maker
     from datetime import timedelta
 
-    # Destroy warm pool instances expiring in the next 2 minutes (use naive datetime for SQLite)
-    # Only destroy instances that are in the warm pool (is_available=True),
-    # NOT instances actively serving a reservation
+    # Expiring warm instances and failed boots whose provider deletion
+    # needs retrying. Failed boots are detached and their token is revoked.
     cutoff = datetime.utcnow() + timedelta(minutes=2)
     destroyed = 0
 
@@ -1107,11 +1111,14 @@ async def cleanup_expired_instances() -> int:
             select(CloudInstance)
             .where(CloudInstance.billing_hour_ends_at < cutoff)
             .where(CloudInstance.billing_hour_ends_at != None)
-            .where(CloudInstance.is_available == True)
+            .where(
+                CloudInstance.is_available.is_(True)
+                | (CloudInstance.current_reservation_id.is_(None) & (CloudInstance.auth_token == ""))
+            )
         )
 
         for instance in result.scalars().all():
-            logger.info(f"Billing expiring for warm pool instance {instance.id}, destroying...")
+            logger.info("Destroying expired or retired instance %s", instance.id)
             if await destroy_instance(instance.id, db):
                 destroyed += 1
 
@@ -1213,6 +1220,22 @@ async def sync_cloud_instances() -> int:
                         cloud_inst = await client.get_instance(instance.id)
                     except CloudProviderError as exc:
                         if exc.status_code == 404:
+                            # The deadline check needs the VM-to-reservation
+                            # link to retry a VM that vanished before login.
+                            if instance.agent_connect_deadline is not None:
+                                waiting = await db.scalar(
+                                    select(Reservation.id).where(
+                                        Reservation.id == instance.current_reservation_id,
+                                        Reservation.instance_id == instance.id,
+                                        Reservation.status == ReservationStatus.PROVISIONING,
+                                    )
+                                )
+                                if waiting is not None:
+                                    logger.warning(
+                                        "Missing VM %s still awaiting its agent, retaining for timeout",
+                                        instance.id,
+                                    )
+                                    continue
                             logger.warning(
                                 "Instance %s missing from %s list and confirmed "
                                 "deleted by direct lookup; removing from database",

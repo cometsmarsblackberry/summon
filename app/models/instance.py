@@ -46,6 +46,9 @@ class CloudInstance(Base):
     
     # Auth token for agent WebSocket connection
     auth_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Only new VMs wait for a first authenticated connection. Cleared once,
+    # even if the agent subsequently disconnects during the image pull.
+    agent_connect_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     
     # Status
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")

@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -78,6 +79,15 @@ class InstancePlanTests(unittest.IsolatedAsyncioTestCase):
             client.create_instance.await_args.kwargs["plan"],
         )
         self.assertEqual("g2-cpu-4-4", instance.shape)
+
+    async def test_shared_provider_path_arms_first_connection_timeout(self):
+        before = datetime.now(timezone.utc).replace(tzinfo=None)
+        instance, _ = await self._create_instance(
+            location_plan=None, provider_plan=None, returned_plan="g2-cpu-4-4",
+        )
+        after = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.assertLessEqual(before + timedelta(minutes=4), instance.agent_connect_deadline)
+        self.assertLessEqual(instance.agent_connect_deadline, after + timedelta(minutes=4))
 
     async def test_location_plan_override_takes_precedence(self):
         _, client = await self._create_instance(
