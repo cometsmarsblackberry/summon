@@ -147,13 +147,22 @@ class ReservationAccessTests(unittest.IsolatedAsyncioTestCase):
         await self.update_booking(status=ReservationStatus.FAILED, failure_reason="provider-secret")
         self.assertEqual("failed", (await self.request("read", 200))["status"])
 
-    async def test_join_only_returns_the_player_sdr_address_and_current_password(self):
+    async def test_join_only_returns_the_sdr_addresses_and_current_passwords(self):
         self.settings.api_clients = clients("join")
-        await self.update_booking(password="updated-secret")
+        await self.update_booking(password="updated-secret", tv_password="updated-tv-secret")
         self.assertEqual(
-            {"address": "169.254.1.2", "port": 40001, "password": "updated-secret"},
+            {
+                "address": "169.254.1.2", "port": 40001, "password": "updated-secret",
+                "sourcetv": {"address": "169.254.1.2", "port": 40002, "password": "updated-tv-secret"},
+            },
             await self.request("join", 200),
         )
+
+    async def test_join_leaves_out_sourcetv_until_the_server_reports_its_port(self):
+        await self.update_booking(sdr_tv_port=None)
+        join = await self.request("join", 200)
+        self.assertEqual(40001, join["port"])
+        self.assertIsNone(join["sourcetv"])
 
     async def test_join_denies_unready_ended_and_expired_servers_even_with_a_direct_ip(self):
         for state in (ReservationStatus.PENDING, ReservationStatus.PROVISIONING, ReservationStatus.ENDED):

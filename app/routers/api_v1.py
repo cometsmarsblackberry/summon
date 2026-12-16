@@ -55,10 +55,20 @@ class ReservationInfo(BaseModel):
     failure_reason: str | None
 
 
+class SourceTVInfo(BaseModel):
+    address: str
+    port: int
+    password: str
+
+
 class JoinInfo(BaseModel):
     address: str
     port: int
     password: str
+    sourcetv: SourceTVInfo | None = Field(description=(
+        "How to watch on SourceTV. Null until the server "
+        "reports its SourceTV port."
+    ))
 
 
 def _utc(value: datetime) -> datetime:
@@ -148,7 +158,12 @@ async def booking_join(
     principal: ApiPrincipal = Depends(require_scope("join")),
     db: AsyncSession = Depends(get_db),
 ) -> JoinInfo:
-    """Return only the current player connection details for a live reservation."""
+    """Return the current player and SourceTV connection details for a live reservation.
+
+    The player password lets anyone in, including as an undelayed spectator, so
+    give it only to the players. SourceTV runs behind tv_delay and can be shown
+    to spectators.
+    """
     reservation = await _owned_reservation(reservation_id, principal, db)
     if (
         reservation.status != ReservationStatus.ACTIVE
@@ -160,8 +175,15 @@ async def booking_join(
         raise HTTPException(409, detail={
             "code": "not_joinable", "message": "The server is not available to join.",
         })
+    sourcetv = None
+    if reservation.sdr_tv_port and reservation.tv_password:
+        sourcetv = SourceTVInfo(
+            address=reservation.sdr_ip, port=reservation.sdr_tv_port,
+            password=reservation.tv_password,
+        )
     return JoinInfo(
         address=reservation.sdr_ip, port=reservation.sdr_port, password=reservation.password,
+        sourcetv=sourcetv,
     )
 
 
