@@ -98,6 +98,9 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_add_column(conn, "users", "has_vac_ban", "BOOLEAN")
     await _migrate_add_column(conn, "users", "profile_public", "BOOLEAN")
     await _migrate_add_column(conn, "users", "steam_data_updated_at", "DATETIME")
+    await _migrate_add_column(conn, "reservations", "api_client_id", "VARCHAR(64)")
+    await _migrate_add_column(conn, "reservations", "api_idempotency_digest", "VARCHAR(64)")
+    await _migrate_add_column(conn, "reservations", "api_request_digest", "VARCHAR(64)")
     await _migrate_add_column(conn, "reservations", "provision_attempts", "INTEGER DEFAULT 0")
     await _migrate_add_column(conn, "reservations", "cloud_retry_pending", "BOOLEAN NOT NULL DEFAULT 0")
     await _migrate_add_column(conn, "reservations", "enable_direct_connect", "BOOLEAN DEFAULT 0")
@@ -294,6 +297,8 @@ async def _migrate_create_indexes(conn) -> None:
         "CREATE INDEX IF NOT EXISTS ix_reservations_user_created_at ON reservations (user_id, created_at)",
         "CREATE INDEX IF NOT EXISTS ix_reservations_status_created_at ON reservations (status, created_at)",
         "CREATE INDEX IF NOT EXISTS ix_reservations_runtime_kind ON reservations (runtime_kind)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_reservations_api_request "
+        "ON reservations (api_client_id, user_id, api_idempotency_digest)",
     ):
         await conn.execute(text(statement))
 

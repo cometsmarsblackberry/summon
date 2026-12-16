@@ -52,6 +52,10 @@ class Reservation(Base):
         Index("ix_reservations_created_at", "created_at"),
         Index("ix_reservations_user_created_at", "user_id", "created_at"),
         Index("ix_reservations_status_created_at", "status", "created_at"),
+        Index(
+            "uq_reservations_api_request", "api_client_id", "user_id",
+            "api_idempotency_digest", unique=True,
+        ),
     )
     
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -63,6 +67,12 @@ class Reservation(Base):
     user_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True, index=True
     )
+
+    # Null for browser bookings. The request identity survives retries and
+    # token rotation without storing the caller's raw idempotency key.
+    api_client_id: Mapped[str | None] = mapped_column(String(64))
+    api_idempotency_digest: Mapped[str | None] = mapped_column(String(64))
+    api_request_digest: Mapped[str | None] = mapped_column(String(64))
     
     # Location
     location: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

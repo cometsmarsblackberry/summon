@@ -32,6 +32,7 @@ from app.services.provider_priority import (
     record_provider_failure,
     record_provider_success,
 )
+from app.services.runtime import update_provisioning_reservation
 
 
 logger = logging.getLogger(__name__)
@@ -309,6 +310,14 @@ def build_reservation_config(
     }
 
 
+async def _fail_provisioning(reservation: Reservation, db: AsyncSession) -> None:
+    await update_provisioning_reservation(
+        reservation, db, status=ReservationStatus.FAILED,
+        failure_reason=public_failure_reason(ReservationStatus.FAILED, reservation.provision_attempts),
+    )
+    await db.commit()
+
+
 async def provision_instance_for_reservation(
     reservation: Reservation,
     db: AsyncSession,
@@ -355,12 +364,7 @@ async def provision_instance_for_reservation(
             reservation.location,
             reservation.reservation_number,
         )
-        reservation.status = ReservationStatus.FAILED
-        reservation.failure_reason = public_failure_reason(
-            reservation.status,
-            reservation.provision_attempts,
-        )
-        await db.commit()
+        await _fail_provisioning(reservation, db)
         return None
 
     # Get ordered providers for this location
@@ -385,12 +389,7 @@ async def provision_instance_for_reservation(
             reservation.reservation_number,
             reservation.location,
         )
-        reservation.status = ReservationStatus.FAILED
-        reservation.failure_reason = public_failure_reason(
-            reservation.status,
-            reservation.provision_attempts,
-        )
-        await db.commit()
+        await _fail_provisioning(reservation, db)
         return None
 
     # Load shared data needed across all provider attempts
@@ -408,9 +407,11 @@ async def provision_instance_for_reservation(
     container_image = await get_container_image(db)
 
     # Update reservation status and increment attempt counter
-    reservation.status = ReservationStatus.PROVISIONING
-    reservation.cloud_retry_pending = False
-    reservation.provision_attempts += 1
+    if not await update_provisioning_reservation(
+        reservation, db, status=ReservationStatus.PROVISIONING,
+        cloud_retry_pending=False, provision_attempts=Reservation.provision_attempts + 1,
+    ):
+        return None
     await db.commit()
 
     # Generate auth token and instance ID for this attempt
@@ -493,6 +494,10 @@ async def provision_instance_for_reservation(
                 return result
 
         # No warm or booting instance — create a new one with this provider
+        # A previous provider call or the pool lookup may have outlived the booking.
+        await db.refresh(reservation, attribute_names=["status"])
+        if reservation.status != ReservationStatus.PROVISIONING:
+            return None
         try:
             result = await _create_new_instance(
                 reservation, client, loc_provider, provider_record,
@@ -532,12 +537,7 @@ async def provision_instance_for_reservation(
         is_retryable = last_error.status_code >= 500 or last_error.status_code == 429
         if not is_retryable and len(location_providers) == 1:
             # Single provider with non-retryable error — fail immediately
-            reservation.status = ReservationStatus.FAILED
-            reservation.failure_reason = public_failure_reason(
-                reservation.status,
-                reservation.provision_attempts,
-            )
-            await db.commit()
+            await _fail_provisioning(reservation, db)
             return None
 
     # Leave as PROVISIONING for caller to retry (transient failure or multi-provider)
@@ -581,6 +581,10 @@ async def _reuse_warm_instance(
             CloudInstance.id == warm_instance.id,
             CloudInstance.instance_id == old_agent_id,
             CloudInstance.is_available == warm_instance.is_available,
+            select(Reservation.id).where(
+                Reservation.id == reservation.id,
+                Reservation.status == ReservationStatus.PROVISIONING,
+            ).exists(),
             CloudInstance.current_reservation_id.is_(None)
             if previous_reservation_id is None
             else CloudInstance.current_reservation_id == previous_reservation_id,

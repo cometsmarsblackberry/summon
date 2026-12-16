@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
@@ -13,50 +13,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.database import get_db
-from app.models.reservation import EndReason, Reservation, ReservationStatus, RuntimeKind
+from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
 from app.models.instant import InstantAssignment, InstantSlot
 from app.models.user import User
 from app.routers.auth import require_user
 from app.services.reservation import (
-    create_reservation,
-    end_reservation,
-    get_user_active_reservation,
     get_reservation_by_id,
     get_user_reservations,
 )
-from app.services.orchestrator import (
-    get_enabled_locations,
-)
+from app.services.booking import BookingError, BookingOptions, book_reservation, end_booking
 from app.services.competitive_configs import (
     AUTO_CONFIG,
     auto_config_command,
-    auto_config_league,
     reservation_auto_config_league,
     startup_config_file,
 )
 from app.services.runtime import (
-    LocationCapacityError,
     awaited_rcon_reservation_runtime,
     configure_uploads_runtime,
-    claim_instant_slot,
-    end_reservation_runtime,
-    ensure_location_capacity,
     get_runtime_competitive_configs,
     get_runtime_stats,
     is_instant_reservation,
-    provision_reservation_runtime,
     rcon_reservation_runtime,
     restart_reservation_runtime,
 )
 from app.i18n import t
 from app.services.failure_messages import public_failure_reason
-from app.services.rate_limit import (
-    check_user_rate_limit,
-    check_site_rate_limit,
-    check_circuit_breaker,
-    RateLimitExceeded,
-    CircuitBreakerOpen,
-)
 from app.utils.maps import is_valid_map_name
 
 
@@ -67,7 +49,6 @@ settings = get_settings()
 
 _CFG_FILE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _STEAM_ID64_RE = re.compile(r"^[0-9]{17}$")
-_reservation_creation_lock = asyncio.Lock()
 _owner_command_state_lock = asyncio.Lock()
 _owner_command_reservations: set[int] = set()
 
@@ -86,24 +67,9 @@ async def check_captcha_required(
     }
 
 
-class CreateReservationRequest(BaseModel):
+class CreateReservationRequest(BookingOptions):
     """Request body for creating a reservation."""
     location: str = Field(..., description="Location code (e.g., 'santiago', 'seoul')")
-    first_map: str = Field("cp_badlands", description="Initial map")
-    config_file: str | None = Field(
-        None,
-        description=(
-            "Competitive config to load on startup, or 'auto' to let the server "
-            "follow the map and team sizes"
-        ),
-    )
-    enable_direct_connect: bool = Field(
-        False,
-        description="Allow direct IP connections and the owner's restricted RCON",
-    )
-    enable_logs_tf_upload: bool = Field(True, description="Upload match logs to logs.tf")
-    enable_demos_tf_upload: bool = Field(True, description="Upload SourceTV demos to demos.tf")
-    enable_mge_logs_upload: bool = Field(True, description="Upload MGE duel logs to the MGE log site")
     captcha_token: str | None = Field(None, description="hCaptcha response token")
 
 
@@ -270,67 +236,6 @@ def _require_reservation_access_or_404(user: User, reservation: Reservation) -> 
         raise HTTPException(status_code=404, detail=t("errors.reservation_not_found"))
 
 
-async def provision_reservation_background(
-    reservation_id: int,
-    db_url: str,
-):
-    """Background task to provision instance for reservation with retry loop.
-
-    Retries up to max_provision_attempts on transient failures (provider 5xx/429,
-    unexpected exceptions). Non-retryable errors (4xx) immediately FAIL.
-    If the reservation is cancelled (ENDED) during provisioning, the loop exits.
-    """
-    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-    from sqlalchemy.pool import NullPool
-
-    # This engine belongs to one background job. Don't retain idle
-    # connections after the attempt or during the retry delay.
-    engine = create_async_engine(db_url, poolclass=NullPool)
-    async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    while True:
-        async with async_session() as db:
-            reservation = await get_reservation_by_id(reservation_id, db)
-            if not reservation:
-                return
-            # Exit if reservation moved to a terminal or non-provisionable state
-            if reservation.status not in (ReservationStatus.PENDING, ReservationStatus.PROVISIONING):
-                return
-            # A queued retry can outlive the reservation during the delay
-            # or while the backend is offline.
-            if (
-                reservation.cloud_retry_pending
-                and reservation.ends_at <= datetime.now(timezone.utc).replace(tzinfo=None)
-            ):
-                await end_reservation(reservation, db, end_reason=EndReason.EXPIRED)
-                return
-
-            result = await provision_reservation_runtime(reservation, db)
-            if result:
-                return  # Success
-
-            # Re-read status after provisioning attempt
-            await db.refresh(reservation)
-
-            if reservation.status == ReservationStatus.FAILED:
-                return  # Non-retryable error
-
-            # Check if max attempts exhausted
-            if reservation.provision_attempts >= settings.max_provision_attempts:
-                reservation.status = ReservationStatus.FAILED
-                reservation.failure_reason = public_failure_reason(
-                    reservation.status,
-                    reservation.provision_attempts,
-                )
-                await db.commit()
-                logger.error(f"Reservation #{reservation.reservation_number} exhausted {reservation.provision_attempts} provision attempts")
-                return
-
-        # Wait before retrying (outside the DB session)
-        logger.info(f"Retrying provisioning for reservation {reservation_id} in 5s (attempt {reservation.provision_attempts})")
-        await asyncio.sleep(5)
-
-
 @router.post("", response_model=ReservationResponse)
 async def create_reservation_endpoint(
     request: CreateReservationRequest,
@@ -339,195 +244,18 @@ async def create_reservation_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Create a new server reservation."""
-    # Check if user is banned
-    if user.is_banned:
-        raise HTTPException(
-            status_code=403,
-            detail=t("errors.banned")
-        )
-    
-    # Steam trust checks
-    from app.services.steam_trust import check_steam_trust, SteamTrustBlocked
     try:
-        await check_steam_trust(user, db)
-    except SteamTrustBlocked as e:
-        raise HTTPException(status_code=403, detail=e.message)
-
-    # Captcha check
-    from app.services.captcha import requires_captcha, verify_captcha
-    if await requires_captcha(user, db):
-        if not request.captcha_token:
-            raise HTTPException(
-                status_code=428,
-                detail=t("errors.captcha_required"),
-                headers={"X-Captcha-Required": "true"},
-            )
-        if not await verify_captcha(request.captcha_token):
-            raise HTTPException(
-                status_code=400,
-                detail=t("errors.captcha_failed"),
-            )
-
-    # Validate location
-    locations = await get_enabled_locations(db)
-    location_codes = [loc.code for loc in locations]
-    if request.location not in location_codes:
+        reservation = await book_reservation(
+            request, [request.location], user, db, background_tasks,
+            captcha_token=request.captcha_token,
+        )
+    except BookingError as exc:
+        # Keep the existing browser API's error shapes and status codes.
         raise HTTPException(
-            status_code=400,
-            detail=t("errors.invalid_location", locations=', '.join(location_codes))
-        )
-    
-    # Validate first_map against enabled maps
-    from app.models.instance import GameMap
-    map_result = await db.execute(
-        select(GameMap.name).where(GameMap.enabled == True)
-    )
-    valid_maps = {row[0] for row in map_result}
-    if request.first_map not in valid_maps:
-        raise HTTPException(
-            status_code=400,
-            detail=t("errors.invalid_map", map=request.first_map)
-        )
-
-    location_record = next(loc for loc in locations if loc.code == request.location)
-    config_league = auto_config_league(location_record.country, location_record.continent)
-    config_file = (request.config_file or "").strip() or None
-    auto_config = config_file == AUTO_CONFIG
-    if auto_config:
-        config_file = None
-    if config_file:
-        if not _CFG_FILE_RE.fullmatch(config_file):
-            raise HTTPException(status_code=400, detail=t("errors.invalid_config"))
-        from app.services.competitive_configs import ALLOWED_PREFIXES
-        allowed_prefixes = list(ALLOWED_PREFIXES)
-        if settings.custom_config_prefixes:
-            allowed_prefixes.extend(
-                prefix.strip()
-                for prefix in settings.custom_config_prefixes.split(",")
-                if prefix.strip()
-            )
-        if not config_file.startswith(tuple(allowed_prefixes)):
-            raise HTTPException(status_code=400, detail=t("errors.unknown_config"))
-
-        # Validate against agents' authoritative config lists when available.
-        # With a cold cache, prefix/name validation still lets provisioning run.
-        from app.routers.internal import competitive_configs as cfg_cache
-        reported_configs = {
-            cfg
-            for item in cfg_cache.values()
-            for cfg in (item.get("exec_cfg_files") or [])
-        }
-        if reported_configs and config_file not in reported_configs:
-            raise HTTPException(
-                status_code=400,
-                detail=t("errors.config_not_available"),
-            )
-
-    # Serialize reservation creation so capacity, rate-limit, and single-active
-    # checks stay accurate under concurrent API requests.
-    async with _reservation_creation_lock:
-        # Capacity is checked before writing the reservation. This is under the
-        # same lock as the single-active and rate checks; Instant's partial
-        # unique indexes remain the cross-session final guard.
-        try:
-            capacity = await ensure_location_capacity(request.location, db)
-        except LocationCapacityError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
-        if request.enable_direct_connect and not capacity.direct_connect_available:
-            raise HTTPException(
-                status_code=409,
-                detail=t("errors.direct_connect_unavailable"),
-            )
-
-        # Check circuit breaker first (admins bypass)
-        if not user.is_admin:
-            try:
-                await check_circuit_breaker(db)
-            except CircuitBreakerOpen as e:
-                raise HTTPException(
-                    status_code=503,
-                    detail=e.message,
-                    headers={"Retry-After": str(e.retry_after_seconds)},
-                )
-
-        # Check rate limits (per-user and site-wide) - admins get higher limits
-        try:
-            await check_user_rate_limit(user.id, db, is_admin=user.is_admin)
-            await check_site_rate_limit(db)
-        except RateLimitExceeded as e:
-            raise HTTPException(
-                status_code=429,
-                detail=e.message,
-                headers={"Retry-After": str(e.retry_after_seconds)},
-            )
-
-        # Check for existing active reservation
-        existing = await get_user_active_reservation(user, db)
-        if existing:
-            raise HTTPException(
-                status_code=400,
-                detail=t("errors.existing_reservation", number=existing.reservation_number)
-            )
-
-        from app.services.settings import get_reservation_settings
-        res_settings = await get_reservation_settings(db)
-
-        # Check daily hours limit
-        from app.services.rate_limit import check_daily_hours_limit, DailyHoursExceeded
-        try:
-            await check_daily_hours_limit(
-                user.id,
-                db,
-                requested_hours=res_settings["max_duration_hours"],
-            )
-        except DailyHoursExceeded as e:
-            raise HTTPException(status_code=429, detail=e.message)
-
-        # Create reservation (use configured max duration, auto-end on empty handles early cleanup)
-        reservation = await create_reservation(
-            user=user,
-            location=request.location,
-            duration_hours=res_settings["max_duration_hours"],
-            first_map=request.first_map,
-            enable_direct_connect=request.enable_direct_connect,
-            config_file=config_file,
-            auto_config=auto_config,
-            auto_config_league=config_league,
-            enable_logs_tf_upload=request.enable_logs_tf_upload,
-            enable_demos_tf_upload=request.enable_demos_tf_upload,
-            enable_mge_logs_upload=request.enable_mge_logs_upload,
-            db=db,
-            commit=False,
-        )
-
-        # Lease an Instant slot before releasing the creation lock. This closes
-        # the check-to-claim gap and ensures an Instant-only location returns a
-        # 409 without leaving behind a failed reservation if another worker won
-        # the final slot concurrently.
-        assignment = await claim_instant_slot(reservation, db)
-        if assignment is None and not capacity.cloud_available:
-            user.reservation_count = max(0, user.reservation_count - 1)
-            await db.delete(reservation)
-            await db.commit()
-            exc = LocationCapacityError(request.location)
-            raise HTTPException(
-                status_code=409,
-                detail={"code": exc.code, "message": str(exc)},
-            )
-        if assignment is None:
-            await db.commit()
-            await db.refresh(reservation)
-
-    # Start provisioning in background
-    background_tasks.add_task(
-        provision_reservation_background,
-        reservation.id,
-        settings.database_url,
-    )
-    
+            status_code=400 if exc.code == "existing_reservation" else exc.status,
+            detail=exc.detail if exc.code == "location_capacity" else str(exc),
+            headers=exc.headers,
+        ) from exc
     return reservation_to_response(reservation, include_secrets=True)
 
 
@@ -926,37 +654,11 @@ async def end_reservation_endpoint(
     
     _require_reservation_access_or_404(user, reservation)
     
-    if not reservation.can_be_ended:
-        raise HTTPException(
-            status_code=400,
-            detail=t("errors.cannot_end_status", status=reservation.status.value)
-        )
-    
-    was_active = reservation.status == ReservationStatus.ACTIVE
-    had_started = reservation.started_at is not None
+    try:
+        await end_booking(reservation, user, db)
+    except BookingError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
-    await end_reservation(
-        reservation,
-        db,
-        end_reason=(
-            EndReason.OWNER if reservation.user_id == user.id else EndReason.ADMIN
-        ),
-    )
-
-    from app.services.timer import cancel_expiry_timer
-    cancel_expiry_timer(reservation_id)
-
-    # Clear in-memory player data
-    from app.routers.internal import clear_player_data
-    clear_player_data(reservation.reservation_number)
-
-    await end_reservation_runtime(
-        reservation,
-        db,
-        was_active=was_active,
-        had_started=had_started,
-    )
-    
     return {"message": t("status.reservation_ended"), "status": reservation.status.value}
 
 

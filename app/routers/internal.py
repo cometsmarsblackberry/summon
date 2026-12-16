@@ -1029,7 +1029,7 @@ async def _handle_instant_failed(
         defer_cloud=True,
     )
     if provision_cloud:
-        from app.routers.reservations import provision_reservation_background
+        from app.services.booking import provision_reservation_background
         task = asyncio.create_task(provision_reservation_background(
             reservation.id, settings.database_url
         ))
@@ -1664,7 +1664,7 @@ async def handle_boot_failed(
 async def retry_provision_after_boot_failure(reservation_id: int):
     """Retry provisioning after a boot failure, with a short delay."""
     await asyncio.sleep(5)
-    from app.routers.reservations import provision_reservation_background
+    from app.services.booking import provision_reservation_background
     await provision_reservation_background(reservation_id, settings.database_url)
 
 

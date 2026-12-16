@@ -665,7 +665,7 @@ async def delete_account(
     await db.execute(
         sql_update(Reservation)
         .where(Reservation.user_id == user.id)
-        .values(user_id=None)
+        .values(user_id=None, api_client_id=None, api_idempotency_digest=None, api_request_digest=None)
     )
 
     if user.is_banned:

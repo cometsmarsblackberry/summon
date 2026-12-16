@@ -7,7 +7,10 @@ identifiers for UI consumption.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+from app.config import get_settings
 
 
 ALLOWED_PREFIXES = (
@@ -141,6 +144,19 @@ def classify_config(cfg_file: str) -> tuple[str, str]:
         if cfg_file.startswith(prefix):
             return league, fmt
     return "Other", "Other"
+
+
+def is_selectable_config_name(name: str) -> bool:
+    """Check reservation config syntax and prefixes before checking agent availability."""
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", name):
+        return False
+    if name.startswith(ALLOWED_PREFIXES):
+        return True
+    return any(
+        name.startswith(prefix.strip())
+        for prefix in get_settings().custom_config_prefixes.split(",")
+        if prefix.strip()
+    )
 
 
 def filter_user_selectable(cfg_files: list[str]) -> list[str]:

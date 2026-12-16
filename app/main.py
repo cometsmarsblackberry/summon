@@ -8,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import StarletteHTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -28,7 +29,7 @@ from app.static_assets import (
     STATIC_ROOT,
     static_asset_url,
 )
-from app.routers import auth, reservations, status, internal, admin, pages, ping, motd, feedback
+from app.routers import api_v1, auth, reservations, status, internal, admin, pages, ping, motd, feedback
 from app.seo import (
     PublicUrlMiddleware,
     alternate_links,
@@ -108,7 +109,7 @@ async def lifespan(app: FastAPI):
     # Instant) and starting its replacement. Only resume known pending work.
     from app.models.instant import InstantAssignment
     from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
-    from app.routers.reservations import provision_reservation_background
+    from app.services.booking import provision_reservation_background
     from sqlalchemy import select
     fallback_recovery_tasks: set[asyncio.Task] = set()
     async with async_session_maker() as db:
@@ -362,6 +363,7 @@ app.mount(
 )
 
 # Include routers
+app.include_router(api_v1.router)
 app.include_router(auth.router)
 app.include_router(pages.router)
 app.include_router(reservations.router)
@@ -635,6 +637,9 @@ async def set_language(request: Request):
 @app.exception_handler(404)
 async def not_found_handler(request: Request, exc: StarletteHTTPException):
     """Custom 404 page."""
+    if request.url.path.startswith(api_v1.PREFIX + "/"):
+        return await http_exception_handler(request, exc)
+
     from app.routers.auth import get_current_user
     from app.database import async_session_maker
 

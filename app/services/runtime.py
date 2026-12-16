@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -93,6 +93,35 @@ def _runtime_value(reservation: Reservation) -> str:
 
 def is_instant_reservation(reservation: Reservation) -> bool:
     return _runtime_value(reservation) == RuntimeKind.INSTANT.value
+
+
+async def update_provisioning_reservation(
+    reservation: Reservation,
+    db: AsyncSession,
+    *,
+    allow_active: bool = False,
+    **changes: Any,
+) -> bool:
+    """Apply a worker's decision only while the reservation still wants a server.
+
+    Cancellation can commit while this session is looking up capacity or
+    waiting on a provider. Check the persisted state in the write itself,
+    leaving the caller to commit any associated lease in the same transaction.
+    """
+    allowed = (ReservationStatus.PENDING, ReservationStatus.PROVISIONING)
+    if allow_active and reservation.status == ReservationStatus.ACTIVE:
+        allowed = (ReservationStatus.ACTIVE,)
+    result = await db.execute(
+        update(Reservation)
+        .where(Reservation.id == reservation.id, Reservation.status.in_(allowed))
+        .values(**changes)
+        .returning(Reservation)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if result.scalar_one_or_none() is not None:
+        return True
+    await db.refresh(reservation)
+    return False
 
 
 async def _get_cloud_instance_record(
@@ -435,23 +464,24 @@ async def claim_instant_slot(
             image_digest=host.ready_image_digest,
         )
         try:
-            async with db.begin_nested():
+            async with db.begin_nested() as claim:
                 db.add(assignment)
                 await db.flush()
+                if not await update_provisioning_reservation(
+                    reservation, db, allow_active=True,
+                    runtime_kind=RuntimeKind.INSTANT,
+                    instance_id=None,
+                    status=ReservationStatus.PROVISIONING,
+                    direct_ip=None if host.sdr_only else host.public_ipv4,
+                    direct_port=None if host.sdr_only else slot.game_port,
+                    direct_tv_port=None if host.sdr_only else slot.tv_port,
+                ):
+                    # The owner ended the reservation before we won the slot.
+                    await claim.rollback()
+                    return None
         except IntegrityError:
             continue
 
-        reservation.runtime_kind = RuntimeKind.INSTANT
-        reservation.instance_id = None
-        reservation.status = ReservationStatus.PROVISIONING
-        if host.sdr_only:
-            reservation.direct_ip = None
-            reservation.direct_port = None
-            reservation.direct_tv_port = None
-        else:
-            reservation.direct_ip = host.public_ipv4
-            reservation.direct_port = slot.game_port
-            reservation.direct_tv_port = slot.tv_port
         slot.last_used_at = _now()
         host.last_used_at = _now()
         await db.commit()
@@ -554,10 +584,11 @@ async def dispatch_instant_start(
 ) -> bool:
     from app.routers.internal import send_instant_command
 
-    # Lifecycle actions can race the detached provisioning worker. Never emit
-    # a late start after an end/cancel/failure has committed. ACTIVE is allowed
+    # Building the config involves several queries. Recheck after those waits
+    # so a concurrent stop isn't replaced by a late start. ACTIVE is allowed
     # because reconciliation may need to recreate a disappeared desired
     # container without changing runtimes.
+    config = await _instant_config(reservation, assignment, db)
     await db.refresh(reservation, attribute_names=["status"])
     if reservation.status not in {
         ReservationStatus.PENDING,
@@ -580,7 +611,7 @@ async def dispatch_instant_start(
         game_port=assignment.slot.game_port,
         tv_port=assignment.slot.tv_port,
         image_digest=assignment.image_digest,
-        config=await _instant_config(reservation, assignment, db),
+        config=config,
     )
     assignment.state = "starting"
     assignment.start_sent_at = _now()
@@ -658,18 +689,21 @@ async def _prepare_cloud_fallback(
         exclude_reservation_id=reservation.id,
     )
     if cloud_capacity <= 0:
-        reservation.status = ReservationStatus.FAILED
-        reservation.failure_reason = "No server capacity is currently available in this location."
+        if not await update_provisioning_reservation(
+            reservation, db, status=ReservationStatus.FAILED,
+            failure_reason="No server capacity is currently available in this location.",
+        ):
+            return False
         await db.commit()
         from app.services.timer import cancel_expiry_timer
         cancel_expiry_timer(reservation.id)
         return False
-    reservation.runtime_kind = RuntimeKind.CLOUD
-    reservation.instance_id = None
-    reservation.status = ReservationStatus.PROVISIONING
-    reservation.direct_ip = None
-    reservation.direct_port = None
-    reservation.direct_tv_port = None
+    if not await update_provisioning_reservation(
+        reservation, db, runtime_kind=RuntimeKind.CLOUD, instance_id=None,
+        status=ReservationStatus.PROVISIONING,
+        direct_ip=None, direct_port=None, direct_tv_port=None,
+    ):
+        return False
     await db.commit()
     logger.info(
         "instant_event=cloud_fallback reservation=%s location=%s",
@@ -763,8 +797,11 @@ async def handle_instant_start_failure(
         failure_message=failure_message,
     )
     if failure_class in TERMINAL_FAILURE_CLASSES:
-        reservation.status = ReservationStatus.FAILED
-        reservation.failure_reason = "The server configuration could not be started."
+        if not await update_provisioning_reservation(
+            reservation, db, status=ReservationStatus.FAILED,
+            failure_reason="The server configuration could not be started.",
+        ):
+            return False
         await db.commit()
         from app.services.timer import cancel_expiry_timer
         cancel_expiry_timer(reservation.id)

@@ -1,12 +1,16 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import BackgroundTasks
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.database import Base
 
 from app.i18n import SUPPORTED_LOCALES, translate
-from app.models.reservation import EndReason, ReservationStatus
+from app.models.reservation import EndReason, Reservation, ReservationStatus
 from app.routers import reservations
 from app.services.end_reasons import public_end_reason
 from app.services.reservation import end_reservation
@@ -127,25 +131,22 @@ class RecordEndReasonTests(unittest.IsolatedAsyncioTestCase):
         db.commit.assert_awaited_once()
 
     async def end_from_website(self, user):
-        reservation = SimpleNamespace(
-            id=42,
-            user_id=7,
-            can_be_ended=True,
-            status=ReservationStatus.ACTIVE,
-            started_at=None,
-            ended_at=None,
-            end_reason=None,
-            reservation_number=1000,
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        db = await self.enterAsyncContext(async_sessionmaker(engine, expire_on_commit=False)())
+        now = datetime.now(timezone.utc)
+        reservation = Reservation(
+            id=42, reservation_number=1000, user_id=7, location="test",
+            status=ReservationStatus.ACTIVE, starts_at=now, ends_at=now + timedelta(hours=1),
+            password="password", tv_password="tv", rcon_password="rcon",
+            motd_token="test", logsecret="logs",
         )
-        db = SimpleNamespace(commit=AsyncMock())
-
+        db.add(reservation)
+        await db.commit()
         with (
-            patch.object(
-                reservations,
-                "get_reservation_by_id",
-                AsyncMock(return_value=reservation),
-            ),
-            patch.object(reservations, "end_reservation_runtime", AsyncMock()),
+            patch("app.services.booking.end_reservation_runtime", AsyncMock()) as teardown,
             patch("app.services.timer.cancel_expiry_timer"),
             patch("app.routers.internal.clear_player_data"),
         ):
@@ -155,6 +156,7 @@ class RecordEndReasonTests(unittest.IsolatedAsyncioTestCase):
                 user=user,
                 db=db,
             )
+        teardown.assert_awaited_once()
         return reservation
 
     async def test_website_end_by_owner_is_recorded_as_owner(self):
