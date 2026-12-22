@@ -107,6 +107,11 @@ templates = Jinja2Templates(directory="templates")
 settings = get_settings()
 
 
+# Public files that are the same for every visitor and rarely change.
+_CRAWLER_FILE_HEADERS = {"Cache-Control": "public, max-age=3600"}
+_FAVICON_HEADERS = {"Cache-Control": "public, max-age=86400"}
+
+
 @router.get("/robots.txt", response_class=HTMLResponse)
 async def robots_txt():
     """Serve robots.txt for search engine crawlers."""
@@ -128,7 +133,9 @@ async def robots_txt():
         f"\n"
         f"Sitemap: {settings.base_url}/sitemap.xml\n"
     )
-    return PlainTextResponse(content, media_type="text/plain")
+    return PlainTextResponse(
+        content, media_type="text/plain", headers=_CRAWLER_FILE_HEADERS
+    )
 
 
 @router.get("/sitemap.xml", response_class=HTMLResponse)
@@ -159,7 +166,9 @@ async def sitemap_xml():
         f"{''.join(entries)}"
         "</urlset>\n"
     )
-    return Response(content=xml, media_type="application/xml")
+    return Response(
+        content=xml, media_type="application/xml", headers=_CRAWLER_FILE_HEADERS
+    )
 
 
 @router.get("/favicon.ico", include_in_schema=False)
@@ -168,7 +177,9 @@ async def favicon():
     from fastapi.responses import RedirectResponse, Response
 
     if settings.favicon_url:
-        return RedirectResponse(url=settings.favicon_url, status_code=302)
+        return RedirectResponse(
+            url=settings.favicon_url, status_code=302, headers=_FAVICON_HEADERS
+        )
     return Response(status_code=404)
 
 

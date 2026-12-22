@@ -6,6 +6,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.routers import pages
 from app.static_assets import static_asset_url
 
 
@@ -77,6 +78,31 @@ class CacheControlTests(unittest.TestCase):
 
                 self.assertEqual(200, response.status_code)
                 self.assertEqual("no-store", response.headers["cache-control"])
+
+    def test_crawler_files_are_cacheable(self):
+        for path in ("/robots.txt", "/sitemap.xml"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+
+                self.assertEqual(200, response.status_code)
+                self.assertEqual(
+                    "public, max-age=3600",
+                    response.headers["cache-control"],
+                )
+
+    def test_only_a_configured_favicon_is_cacheable(self):
+        icon = "https://example.com/icon.svg"
+        for url, status, cache_control in (
+            (icon, 302, "public, max-age=86400"),
+            ("", 404, "no-store"),
+        ):
+            with self.subTest(url=url), patch.object(
+                pages.settings, "favicon_url", url
+            ):
+                response = self.client.get("/favicon.ico", follow_redirects=False)
+
+                self.assertEqual(status, response.status_code)
+                self.assertEqual(cache_control, response.headers["cache-control"])
 
 
 if __name__ == "__main__":
