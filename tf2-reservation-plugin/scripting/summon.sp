@@ -19,7 +19,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.24"
+#define PLUGIN_VERSION "1.6.25"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -3112,7 +3112,67 @@ Action HandleOwnerMapCommand(int client, int args, const char[] trigger)
     char mapName[PLATFORM_MAX_PATH];
     GetCmdArg(1, mapName, sizeof(mapName));
 
+    // File names on the server and on FastDL are case-sensitive.
+    ArrayList matches = CollectOwnerMapNames(mapName);
+    int exact = FindMapNameInList(matches, mapName);
+    if (exact != -1)
+        matches.GetString(exact, mapName, sizeof(mapName));
+    delete matches;
+
+    // Part of a name is only looked up in MapDownloader_OnMapNotFound, once
+    // FastDL turns out to have no map by exactly this name.
     RequestOwnerMapChange(client, mapName);
+    return Plugin_Handled;
+}
+
+int FindMapNameInList(ArrayList names, const char[] mapName)
+{
+    char name[MAX_MAP_NAME_LENGTH];
+    for (int i = 0; i < names.Length; i++)
+    {
+        names.GetString(i, name, sizeof(name));
+        if (StrEqual(name, mapName, false))
+            return i;
+    }
+    return -1;
+}
+
+public Action MapDownloader_OnMapNotFound(int client, const char[] mapName)
+{
+    // Only for !map and !changemap. Whatever else changes the map, such as a
+    // lobby site over RCON, uses full names and could not answer a menu.
+    if (!IsOwner(client))
+        return Plugin_Continue;
+
+    // A full name that FastDL lacks must not be requested again.
+    ArrayList matches = CollectOwnerMapNames(mapName);
+    if (matches.Length == 0 || FindMapNameInList(matches, mapName) != -1)
+    {
+        delete matches;
+        return Plugin_Continue;
+    }
+
+    if (matches.Length == 1)
+    {
+        char match[MAX_MAP_NAME_LENGTH];
+        matches.GetString(0, match, sizeof(match));
+        LogMessage("[summon] Map name \"%s\" matches %s", mapName, match);
+        RequestOwnerMapChange(client, match);
+    }
+    else
+    {
+        char title[MAX_MAP_NAME_LENGTH + 32];
+        Format(title, sizeof(title), "Maps matching \"%s\"", mapName);
+        PrintToChat(
+            client,
+            "\x01[\x07FF6600Summon\x01] %d maps match \x0799FF99%s\x01. Choose one from the menu.",
+            matches.Length,
+            mapName
+        );
+        DisplayOwnerMapMenu(client, matches, title, false);
+    }
+
+    delete matches;
     return Plugin_Handled;
 }
 
@@ -3144,9 +3204,16 @@ void ShowOwnerMapMenu(int client)
         return;
     }
 
+    DisplayOwnerMapMenu(client, names, "Change Map", true);
+    delete names;
+}
+
+// The back button leads to the !admin menu.
+void DisplayOwnerMapMenu(int client, ArrayList names, const char[] title, bool backButton)
+{
     Menu menu = new Menu(OwnerMapMenuHandler);
-    menu.SetTitle("Change Map");
-    menu.ExitBackButton = true;
+    menu.SetTitle("%s", title);
+    menu.ExitBackButton = backButton;
 
     char mapName[MAX_MAP_NAME_LENGTH];
     for (int i = 0; i < names.Length; i++)
@@ -3155,7 +3222,6 @@ void ShowOwnerMapMenu(int client)
         menu.AddItem(mapName, mapName);
     }
 
-    delete names;
     menu.Display(client, 30);
 }
 

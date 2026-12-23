@@ -41,7 +41,7 @@
 #pragma semicolon 1
 #pragma newdecls required
 
-#define PLUGIN_VERSION "1.2.2"
+#define PLUGIN_VERSION "1.3.0"
 
 #define MAP_DOWNLOAD_CONNECT_TIMEOUT 5
 #define MAP_DOWNLOAD_ATTEMPT_TIMEOUT 180
@@ -49,9 +49,18 @@
 #define MAP_DOWNLOAD_MAX_ATTEMPTS 3
 #define MAX_DOWNLOAD_MAP_NAME 64
 
+// How long a download runs before chat hears about it. FastDL answers for a
+// map it does not have well within this.
+#define MAP_DOWNLOAD_ANNOUNCE_DELAY 1.0
+
 ConVar g_cvMapDownloadURL;
 
+GlobalForward g_fwdOnMapNotFound;
+
 bool g_bMapDownloading = false;
+// User ID of the player who asked for the download, or 0 for the server.
+int g_iMapDownloadUserId = 0;
+Handle g_hMapDownloadAnnounceTimer = null;
 bool g_bSummonLoaded = false;
 
 public Plugin myinfo = {
@@ -69,6 +78,13 @@ public void OnPluginStart()
         "https://fastdl.serveme.tf/maps",
         "Base URL for map downloads (without trailing slash)",
         FCVAR_PROTECTED
+    );
+
+    g_fwdOnMapNotFound = new GlobalForward(
+        "MapDownloader_OnMapNotFound",
+        ET_Hook,
+        Param_Cell,
+        Param_String
     );
 
     RegConsoleCmd("sm_changemap", Command_Map, "Change to a map, downloading it if needed");
@@ -112,8 +128,7 @@ public Action Command_Map(int client, int args)
     GetCmdArg(1, mapName, sizeof(mapName));
 
     // Map exists locally — let basecommands handle it normally
-    char displayName[PLATFORM_MAX_PATH];
-    if (FindMap(mapName, displayName, sizeof(displayName)) != FindMap_NotFound)
+    if (IsMapInstalled(mapName))
         return Plugin_Continue;
 
     // Check admin permission before downloading
@@ -156,9 +171,7 @@ public Action Listener_Changelevel(int client, const char[] command, int argc)
     char mapName[PLATFORM_MAX_PATH];
     GetCmdArg(1, mapName, sizeof(mapName));
 
-    char displayName[PLATFORM_MAX_PATH];
-    if (FindMap(mapName, displayName, sizeof(displayName)) != FindMap_NotFound
-        || !IsDownloadableMapName(mapName))
+    if (IsMapInstalled(mapName) || !IsDownloadableMapName(mapName))
     {
         // Map exists locally, or cannot be downloaded — let the engine handle it
         return Plugin_Continue;
@@ -182,13 +195,9 @@ void ChangeMapIfAvailable(const char[] mapName, int client)
         return;
     }
 
-    char displayName[PLATFORM_MAX_PATH];
-    if (FindMap(mapName, displayName, sizeof(displayName)) != FindMap_NotFound)
+    if (IsMapInstalled(mapName))
     {
-        PrintToChatAll("\x01[\x07FF6600Map\x01] Changing map to \x0799FF99%s\x01...", mapName);
-        DataPack pack = new DataPack();
-        pack.WriteString(mapName);
-        CreateTimer(1.0, Timer_ChangeMap, pack);
+        ChangeToInstalledMap(mapName);
         return;
     }
 
@@ -200,7 +209,25 @@ void ChangeMapIfAvailable(const char[] mapName, int client)
         LogMessage("[mapdownloader] Refusing to download invalid map name \"%s\"", mapName);
         return;
     }
-    DownloadMap(mapName);
+    DownloadMap(mapName, client);
+}
+
+// The engine also accepts part of a name, so it would load cp_example_rc2 for
+// cp_example. Such a match does not count: the map that was asked for may
+// still be on FastDL.
+bool IsMapInstalled(const char[] mapName)
+{
+    char foundMap[PLATFORM_MAX_PATH];
+    FindMapResult result = FindMap(mapName, foundMap, sizeof(foundMap));
+    return result != FindMap_NotFound && result != FindMap_FuzzyMatch;
+}
+
+void ChangeToInstalledMap(const char[] mapName)
+{
+    PrintToChatAll("\x01[\x07FF6600Map\x01] Changing map to \x0799FF99%s\x01...", mapName);
+    DataPack pack = new DataPack();
+    pack.WriteString(mapName);
+    CreateTimer(1.0, Timer_ChangeMap, pack);
 }
 
 // The name becomes part of the download URL and of the file path the map is
@@ -227,11 +254,60 @@ bool IsDownloadableMapName(const char[] mapName)
     return true;
 }
 
-void DownloadMap(const char[] mapName)
+void DownloadMap(const char[] mapName, int client)
 {
     g_bMapDownloading = true;
+    g_iMapDownloadUserId = client > 0 ? GetClientUserId(client) : 0;
 
     StartMapDownloadAttempt(mapName, 1, GetTime());
+}
+
+void EndMapDownload()
+{
+    g_bMapDownloading = false;
+    delete g_hMapDownloadAnnounceTimer;
+}
+
+public Action Timer_AnnounceMapDownload(Handle timer, DataPack pack)
+{
+    g_hMapDownloadAnnounceTimer = null;
+
+    char mapName[PLATFORM_MAX_PATH];
+    char url[512];
+    pack.Reset();
+    pack.ReadString(mapName, sizeof(mapName));
+    pack.ReadString(url, sizeof(url));
+
+    PrintToChatAll("\x01[\x07FF6600Map\x01] Map \x0799FF99%s\x01 not found. Downloading from \x0799CCFF%s\x01...", mapName, url);
+    return Plugin_Stop;
+}
+
+// FastDL does not have the map either, so the name may be part of another
+// map's name.
+void HandleMapNotFound(const char[] mapName)
+{
+    // 0 for the server, and also if the player has left.
+    int client = GetClientOfUserId(g_iMapDownloadUserId);
+
+    Action result = Plugin_Continue;
+    Call_StartForward(g_fwdOnMapNotFound);
+    Call_PushCell(client);
+    Call_PushString(mapName);
+    Call_Finish(result);
+    if (result >= Plugin_Handled)
+        return;
+
+    // Without another plugin's choice, take the engine's among the installed
+    // maps. Its full name keeps the changelevel from coming back here.
+    char foundMap[PLATFORM_MAX_PATH];
+    if (FindMap(mapName, foundMap, sizeof(foundMap)) == FindMap_FuzzyMatch && IsMapInstalled(foundMap))
+    {
+        LogMessage("[mapdownloader] %s is not on the download server, using installed map %s", mapName, foundMap);
+        ChangeToInstalledMap(foundMap);
+        return;
+    }
+
+    PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Map %s not found on download server.", mapName);
 }
 
 void StartMapDownloadAttempt(const char[] mapName, int attempt, int startedAt)
@@ -239,7 +315,7 @@ void StartMapDownloadAttempt(const char[] mapName, int attempt, int startedAt)
     int remaining = MAP_DOWNLOAD_OPERATION_TIMEOUT - (GetTime() - startedAt);
     if (remaining <= 0)
     {
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Failed to download %s: download time limit exceeded.", mapName);
         LogError("[mapdownloader] Download time limit exceeded for %s after %d attempt(s)", mapName, attempt - 1);
         return;
@@ -267,14 +343,19 @@ void StartMapDownloadAttempt(const char[] mapName, int attempt, int startedAt)
     // A truncated path would name another file.
     if (urlLength >= sizeof(url) - 1 || savePathLength >= sizeof(savePath) - 1)
     {
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Failed to download %s: the download URL is too long.", mapName);
         LogError("[mapdownloader] Download URL or path for %s is too long", mapName);
         return;
     }
 
     if (attempt == 1)
-        PrintToChatAll("\x01[\x07FF6600Map\x01] Map \x0799FF99%s\x01 not found. Downloading from \x0799CCFF%s\x01...", mapName, url);
+    {
+        DataPack announcePack;
+        g_hMapDownloadAnnounceTimer = CreateDataTimer(MAP_DOWNLOAD_ANNOUNCE_DELAY, Timer_AnnounceMapDownload, announcePack);
+        announcePack.WriteString(mapName);
+        announcePack.WriteString(url);
+    }
     LogMessage("[mapdownloader] Downloading %s from %s (attempt %d/%d)", mapName, url, attempt, MAP_DOWNLOAD_MAX_ATTEMPTS);
 
     DataPack pack = new DataPack();
@@ -360,7 +441,7 @@ public void OnMapDownloaded(HTTPStatus status, DataPack pack, const char[] error
         if (TryScheduleMapDownloadRetry(mapName, attempt, startedAt, error))
             return;
 
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Failed to download %s: %s", mapName, error);
         LogError("[mapdownloader] Download error for %s after %d attempt(s): %s", mapName, attempt, error);
         return;
@@ -368,9 +449,9 @@ public void OnMapDownloaded(HTTPStatus status, DataPack pack, const char[] error
 
     if (status == HTTPStatus_NotFound)
     {
-        g_bMapDownloading = false;
-        PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Map %s not found on download server.", mapName);
         DeleteFile(savePath);
+        EndMapDownload();
+        HandleMapNotFound(mapName);
         return;
     }
 
@@ -382,7 +463,7 @@ public void OnMapDownloaded(HTTPStatus status, DataPack pack, const char[] error
         if (IsRetryableHTTPStatus(status) && TryScheduleMapDownloadRetry(mapName, attempt, startedAt, reason))
             return;
 
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Failed to download %s (HTTP %d).", mapName, status);
         LogError("[mapdownloader] HTTP error for %s after %d attempt(s): %d", mapName, attempt, status);
         return;
@@ -395,7 +476,7 @@ public void OnMapDownloaded(HTTPStatus status, DataPack pack, const char[] error
         if (TryScheduleMapDownloadRetry(mapName, attempt, startedAt, "downloaded file is too small"))
             return;
 
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Downloaded file for %s is too small. Discarding.", mapName);
         LogError("[mapdownloader] Downloaded file for %s was too small after %d attempt(s)", mapName, attempt);
         return;
@@ -406,13 +487,13 @@ public void OnMapDownloaded(HTTPStatus status, DataPack pack, const char[] error
     if (!RenameFile(mapPath, savePath))
     {
         DeleteFile(savePath);
-        g_bMapDownloading = false;
+        EndMapDownload();
         PrintToChatAll("\x01[\x07FF6600Map\x01] \x07FF6666Failed to save %s after downloading it.", mapName);
         LogError("[mapdownloader] Could not rename %s to %s", savePath, mapPath);
         return;
     }
 
-    g_bMapDownloading = false;
+    EndMapDownload();
     PrintToChatAll("\x01[\x07FF6600Map\x01] \x0799FF99%s downloaded. Changing map...", mapName);
     LogMessage("[mapdownloader] %s downloaded, changing level", mapName);
 

@@ -65,7 +65,7 @@ countdown. Both commands also support SourceMod's silent `/pause` and
 | `!admin` | Open the Summon menu for reservation information, maps, configs, restarts, and ending or cancelling the reservation. |
 | `!end` | Start a 10-second countdown, notify the backend, and then remove all players. |
 | `!cancel` | Cancel an active `!end` countdown. |
-| `!changemap <map>`, `!map <map>` | Change to a local map or download a missing map through `mapdownloader.smx`. |
+| `!changemap <map>`, `!map <map>` | Change to a local map or download a missing map through `mapdownloader.smx`. [Part of a name](#partial-map-names) is enough. |
 | `!config [name]`, `!cfg [name]` | Load an approved competitive config. With no name, show the current config and open the league/config menu. |
 | `!config auto` | Turn on [Auto config](#auto-config). The league menu lists it too. |
 | `!restart` | Open a menu to restart the tournament, game, or round. |
@@ -412,12 +412,28 @@ plain map names (letters, numbers, underscores and hyphens, at most 64
 characters) are downloaded, because the name becomes part of the download URL
 and of the saved file's path.
 
+A map counts as installed only under its exact name. The engine itself also
+accepts part of one, and would load an installed `cp_example_rc2` for
+`cp_example` even when FastDL has `cp_example`.
+
 Each download attempt has a five-second connection timeout and a three-minute
 transfer timeout. Transport failures, HTTP 408/429 and 5xx responses, and files
 smaller than 1 KiB are retried after two and five seconds, up to three attempts
 within a four-minute overall budget. Other non-200 responses fail immediately.
 Successful downloads are saved under the server's `maps/` directory before the
 level changes.
+
+#### Partial map names
+
+When neither the server nor FastDL has a map by the exact name the owner gave
+`!map` or `!changemap`, Summon looks for maps whose names contain it, ignoring
+case, among the installed maps and those offered on the reservation form. It
+changes to the only match, so `!map sunshine` loads `cp_sunshine`, or opens a
+menu when there are several.
+
+Other map changes, such as `changelevel` from the web panel or RCON, need a
+full name for a map that is not installed. If FastDL does not have the map
+either, they fall back to the engine's choice among the installed maps.
 
 ## SourceTV map-change wait
 
@@ -501,7 +517,7 @@ that the allowlist can be reloaded. Set `SUMMON_PLUGIN_SOURCE` to a local
 checkout of this directory to build an image with unpublished changes.
 
 `summon.sp` requires the `ripext`, `logstf`, and `demostf` includes, which the
-image build provides. `scripting/include/summon.inc` declares Summon's
-map-change forward for other plugins. Without it, `mapdownloader.sp` compiles
-in standalone mode and does not receive owner-approved map changes, so the
-image build fails if it is missing.
+image build provides. `scripting/include/summon.inc` declares the forwards
+through which Summon and Map Downloader work together. Without it,
+`mapdownloader.sp` compiles in standalone mode and does not receive
+owner-approved map changes, so the image build fails if it is missing.
