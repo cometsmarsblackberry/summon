@@ -131,8 +131,6 @@
         "route_direct": "เชื่อมต่อโดยตรง",
         "route_sdr": "Relay ของ Steam (SDR)",
         "rcon": "RCON",
-        "rcon_address": "ที่อยู่เซิร์ฟเวอร์",
-        "rcon_password": "รหัสผ่าน RCON",
         "direct_connect_starting": "ผู้เล่นจะเข้าร่วมได้เมื่อเซิร์ฟเวอร์พร้อม หากต้องลองเริ่มใหม่ ที่อยู่นี้อาจเปลี่ยนไป",
         "copy": "คัดลอก",
         "copied": "คัดลอกแล้ว!",

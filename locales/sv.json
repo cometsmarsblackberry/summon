@@ -131,8 +131,6 @@
         "route_direct": "Direktanslutning",
         "route_sdr": "Steam-relä (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Serveradress",
-        "rcon_password": "RCON-lösenord",
         "direct_connect_starting": "Spelare kan ansluta när servern är redo. Om starten måste göras om kan adressen ändras.",
         "copy": "Kopiera",
         "copied": "Kopierat!",

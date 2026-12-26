@@ -131,8 +131,6 @@
         "route_direct": "Sambungan Terus",
         "route_sdr": "Relay Steam (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Alamat pelayan",
-        "rcon_password": "Kata laluan RCON",
         "direct_connect_starting": "Pemain boleh menyertai sebaik sahaja pelayan sedia. Jika permulaan perlu dicuba semula, alamat ini mungkin berubah.",
         "copy": "Salin",
         "copied": "Disalin!",

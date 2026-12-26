@@ -131,8 +131,6 @@
         "route_direct": "Conexão direta",
         "route_sdr": "Retransmissão do Steam (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Endereço do servidor",
-        "rcon_password": "Senha do RCON",
         "direct_connect_starting": "Os jogadores poderão entrar quando o servidor estiver pronto. Se a inicialização precisar ser repetida, este endereço pode mudar.",
         "copy": "Copiar",
         "copied": "Copiado!",

@@ -131,8 +131,6 @@
         "route_direct": "ダイレクト接続",
         "route_sdr": "Steamリレー (SDR)",
         "rcon": "RCON",
-        "rcon_address": "サーバーアドレス",
-        "rcon_password": "RCONパスワード",
         "direct_connect_starting": "サーバーの準備ができるとプレイヤーが参加できます。起動を再試行した場合、このアドレスは変わることがあります。",
         "copy": "コピー",
         "copied": "コピーしました！",

@@ -131,8 +131,6 @@
         "route_direct": "Direktang Koneksyon",
         "route_sdr": "Relay ng Steam (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Address ng server",
-        "rcon_password": "RCON password",
         "direct_connect_starting": "Makakasali ang mga manlalaro kapag handa na ang server. Kung kailangang ulitin ang pag-start, maaaring magbago ang address na ito.",
         "copy": "Kopyahin",
         "copied": "Nakopya na!",

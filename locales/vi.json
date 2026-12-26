@@ -131,8 +131,6 @@
         "route_direct": "Kết nối trực tiếp",
         "route_sdr": "Relay của Steam (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Địa chỉ máy chủ",
-        "rcon_password": "Mật khẩu RCON",
         "direct_connect_starting": "Người chơi có thể vào khi máy chủ sẵn sàng. Nếu phải khởi động lại, địa chỉ này có thể thay đổi.",
         "copy": "Sao chép",
         "copied": "Đã sao chép!",

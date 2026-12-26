@@ -134,8 +134,6 @@
         "route_direct": "Direct",
         "route_sdr": "Steam relay (SDR)",
         "rcon": "RCON",
-        "rcon_address": "Server address",
-        "rcon_password": "RCON password",
         "direct_connect_starting": "Players can join once the server is ready. If startup has to be retried, this address may change.",
         "copy": "Copy",
         "copied": "Copied!",
