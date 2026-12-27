@@ -115,7 +115,7 @@
         },
 
         // Splits a command into the text before its address, the address and
-        // the text after, so that the address can be selected on its own.
+        // the text after, so that a double-click can select the whole address.
         commandParts(command) {
             const start = command.indexOf(' ') + 1;
             const end = command.indexOf(';');
@@ -1517,7 +1517,8 @@
                         </p>
                         <div class="flex items-center gap-2">
                             <code class="min-w-0 flex-1 whitespace-normal break-words px-3 py-2 bg-slate-50 rounded text-sm font-mono"><span
-                                x-text="commandParts(row.command)[0]"></span><span class="select-all"
+                                x-text="commandParts(row.command)[0]"></span><span
+                                @dblclick="window.getSelection().selectAllChildren($el)"
                                 x-text="commandParts(row.command)[1]"></span><span
                                 x-text="commandParts(row.command)[2]"></span></code>
                             <button
