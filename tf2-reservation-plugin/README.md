@@ -37,6 +37,8 @@ image. Operators do not install the plugins or their dependencies separately.
   caught up, but only while someone is watching.
 - Refuses [Mann vs. Machine](#mann-vs-machine) maps on servers with too few
   player slots for them, where the game would quit.
+- Gives the owner chat commands for Mann vs. Machine waves, cash, robots, and
+  missions.
 
 ## Commands
 
@@ -70,6 +72,19 @@ countdown. Both commands also support SourceMod's silent `/pause` and
 | `!config auto` | Turn on [Auto config](#auto-config). The league menu lists it too. |
 | `!restart` | Open a menu to restart the tournament, game, or round. |
 | `!command <command> [arguments...]`, `!cmd ...`, `!rcon ...` | Run a command from the reservation-owner allowlist. `exec <config>` is accepted too and loads the config like `!config`. |
+
+These work only on [Mann vs. Machine](#mann-vs-machine) maps:
+
+| Chat command | Description |
+| --- | --- |
+| `!wave <number>` | Change to a wave of the mission. Players get all the money of the waves before it, and their upgrades are refunded. |
+| `!wave_start` | Start the next wave now, without the ready-up. |
+| `!wave_restart` | Restart the running wave. As after losing it, players go back to the upgrades they had when the wave before it ended, and get back the cash they spent since. |
+| `!addcash [player] <amount>` | Give a player cash, or everyone on RED when no player is named. |
+| `!collect_cash` | Collect all cash on the map for the team. |
+| `!panic` | Destroy every robot and tank on the map, and the robots' buildings, and collect their cash. The wave goes on, so more robots can come. |
+| `!kill_tank [number]` | Destroy one tank. With no number, list the tanks and their health. |
+| `!mission [name]` | Change the map's mission. Part of a name is enough. With no name, open a menu of the map's missions. |
 
 In the owner's `!admin` menu, **Change Map** lists installed maps and maps
 offered on the reservation form, in the same order as `maps *`. Selecting
@@ -331,6 +346,8 @@ Owner-command execution has the following safeguards:
   notify ConVar, so the engine announces every change in chat, including
   changes made by configs. Players cannot see who watches SourceTV, so a
   shorter delay would otherwise go unnoticed.
+- `tf_mvm_defenders_team_size` may only read the current size or set one whole
+  number from 1 to 10.
 - `sv_cheats` lets every player create entities and run scripts. On Valve's
   maps a `point_servercommand` entity, or a script that calls
   `SendToServerConsole`, would then run any server command for them. While
@@ -464,7 +481,8 @@ On a Mann vs. Machine map TF2 quits when the server has fewer than 32 slots,
 SourceTV's included, and the slot count cannot change while the server runs.
 The Summon agent starts servers with `+maxplayers 32` (33 slots with
 SourceTV). The game itself then limits each mission to 6 defenders and 10
-connected players, and keeps the other slots for its 22 robots.
+connected players, and keeps the other slots for its 22 robots. The owner can
+allow up to 10 defenders with `!rcon tf_mvm_defenders_team_size 10`.
 
 On a server started with fewer slots, Summon refuses maps named `mvm_*`, the
 names Mann vs. Machine maps have, and says why in chat. It refuses the
@@ -477,6 +495,21 @@ it.
 The game connects the robots itself, and once kicked they stay away until the
 map loads again, so `summon_reset` leaves them in place. With
 [Auto config](#auto-config) on, a Mann vs. Machine map gets `summon_reset`.
+
+The owner's [wave, cash, robot, and mission commands](#reservation-owner) also
+work from the server console and RCON, as `sm_wave`, `sm_addcash`, and so on.
+
+`!mission` offers the missions the game's own vote does: the files in
+`scripts/population` named after the map, and those packed into the map. The
+game loads the map's default mission when it does not know a name, so Summon
+passes on only names from that list.
+
+The game works out each player's cash again whenever a wave is changed,
+restarted, or lost, when a player joins RED, and when they refund their
+upgrades. It knows nothing of cash given with `!addcash`, so Summon keeps
+count and adds it back each time. Cash given to everyone also goes to players
+who join later. The count starts over with a new mission or map. The game
+gives no player more than 30000.
 
 ## Backend integration
 

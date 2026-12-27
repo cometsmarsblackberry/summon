@@ -5,6 +5,8 @@
  * Commands: !admin, !reservation, !res, !who, !end, !cancel,
  *           !changemap, !map, !config, !cfg, !restart, !command, !cmd, !rcon,
  *           !pause, !unpause
+ *           On Mann vs. Machine maps: !wave, !wave_start, !wave_restart,
+ *           !addcash, !collect_cash, !panic, !kill_tank, !mission
  */
 
 #include <sourcemod>
@@ -19,7 +21,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.25"
+#define PLUGIN_VERSION "1.6.26"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -93,6 +95,15 @@
 // TF2 quits on a Mann vs. Machine map when the server has fewer slots than
 // this, SourceTV's included. The slot count cannot change while it runs.
 #define MVM_MIN_MAX_CLIENTS 32
+// Mann vs. Machine lets in 10 players, and with 22 robots and SourceTV they
+// fill the 33 slots.
+#define OWNER_DEFENDERS_COMMAND "tf_mvm_defenders_team_size"
+#define MAX_OWNER_DEFENDERS 10
+#define MVM_JUMP_COMMAND "tf_mvm_jump_to_wave"
+// The game gives no player more cash than this.
+#define MAX_MVM_CASH 30000
+// More than any tank or building has.
+#define MVM_DESTROY_DAMAGE 10000000
 // Room for longer passwords than owners can set (64 characters), so that a
 // password is never cut short to one the backend would accept.
 #define MAX_REPORTED_PASSWORD_LENGTH 128
@@ -217,6 +228,19 @@ bool g_bMapCatalogRequestPending = false;
 bool g_bMapCatalogCurrent = false;
 float g_fMapCatalogRetryAt = 0.0;
 
+// Cash given with !addcash on this mission: to everyone on RED, and to single
+// players by account.
+int g_iMvMTeamCash = 0;
+StringMap g_mMvMPlayerCash;
+// Players who just joined RED and still have to get theirs.
+bool g_bMvMCashPending[MAXPLAYERS + 1];
+// Set while !wave changes the wave, which keeps the given cash.
+bool g_bMvMWaveJump = false;
+// The player whose upgrade refund the game is handling, and whether it went
+// through.
+int g_iMvMRefundClient = 0;
+bool g_bMvMRefunded = false;
+
 public Plugin myinfo = {
     name = PLUGIN_NAME,
     author = "",
@@ -264,6 +288,29 @@ public void OnPluginStart()
     RegConsoleCmd("sm_config", Command_Config, "Show the current config, or load one (owner only)");
     RegConsoleCmd("sm_cfg", Command_Config, "Alias of sm_config");
     RegConsoleCmd("sm_restart", Command_Restart, "Restart tournament/game/round (owner only)");
+
+    // Mann vs. Machine
+    LoadTranslations("common.phrases");
+    g_mMvMPlayerCash = new StringMap();
+    RegConsoleCmd("sm_wave", Command_MvMWave, "Change to a wave of the mission (owner only)");
+    RegConsoleCmd("sm_wave_start", Command_MvMWaveStart, "Start the next wave now (owner only)");
+    RegConsoleCmd("sm_wave_restart", Command_MvMWaveRestart, "Restart the current wave (owner only)");
+    RegConsoleCmd("sm_addcash", Command_MvMAddCash, "Give cash to a player or everyone on RED (owner only)");
+    RegConsoleCmd("sm_collect_cash", Command_MvMCollectCash, "Collect all cash on the map (owner only)");
+    RegConsoleCmd("sm_panic", Command_MvMPanic, "Destroy all robots and tanks on the map (owner only)");
+    RegConsoleCmd("sm_kill_tank", Command_MvMKillTank, "List the tanks, or destroy one (owner only)");
+    RegConsoleCmd("sm_mission", Command_MvMMission, "Change the map's mission (owner only)");
+    RegServerCmd("sm_summon_wave_jump_done", Command_MvMWaveJumpDone, "Used by sm_wave");
+    if (!HookEventEx("teamplay_round_start", Event_MvMRoundStart)
+        || !HookEventEx("mvm_reset_stats", Event_MvMResetStats)
+        || !HookEventEx("player_team", Event_MvMPlayerTeam)
+        || !HookEventEx("player_spawn", Event_MvMPlayerSpawn))
+    {
+        LogError("[summon] Mann vs. Machine events not found; cash given with !addcash may not last");
+    }
+    AddCommandListener(Listener_MvMJoinTeam, "jointeam");
+    AddCommandListener(Listener_MvMJoinTeam, "autoteam");
+
     RegAdminCmd(
         "sm_summon_reload_owner_commands",
         Command_ReloadOwnerCommands,
@@ -493,6 +540,8 @@ public void OnMapStart()
     // Admins may have changed the catalog since the last map.
     g_bMapCatalogCurrent = false;
     RequestMapCatalog();
+
+    ClearMvMCash();
 }
 
 public void OnConfigsExecuted()
@@ -1412,6 +1461,18 @@ bool AreOwnerCommandArgumentsAllowed(
             || (valueArgumentCount == 1 && IsAllowedTVDelay(firstValue)))
             return true;
         strcopy(message, messageSize, "tv_delay takes one whole number of seconds from 0 to 120.");
+        return false;
+    }
+
+    // Reading the current size takes no value argument.
+    if (StrEqual(operation, OWNER_DEFENDERS_COMMAND))
+    {
+        if (valueArgumentCount == 0)
+            return true;
+        int size = IsDecimalNumber(firstValue, 2) ? StringToInt(firstValue) : 0;
+        if (valueArgumentCount == 1 && size >= 1 && size <= MAX_OWNER_DEFENDERS)
+            return true;
+        Format(message, messageSize, "%s takes one whole number from 1 to %d.", operation, MAX_OWNER_DEFENDERS);
         return false;
     }
 
@@ -3249,6 +3310,740 @@ public int OwnerMapMenuHandler(Menu menu, MenuAction action, int param1, int par
         delete menu;
     }
     return 0;
+}
+
+// ============================================================================
+// Mann vs. Machine Commands (owner only)
+// ============================================================================
+
+// Checks that the caller may run a Mann vs. Machine command here, and tells
+// them why not. The server console may, like the reservation owner.
+bool CanUseMvMCommand(int client)
+{
+    if (client != 0 && !IsOwner(client))
+    {
+        ReplyMvM(client, true, "Only the reservation owner can use this command.");
+        return false;
+    }
+    if (!IsMannVsMachine() || GetMvMResource() == -1)
+    {
+        ReplyMvM(client, true, "This command only works on Mann vs. Machine maps.");
+        return false;
+    }
+    return true;
+}
+
+void ReplyMvM(int client, bool isError, const char[] format, any ...)
+{
+    char message[256];
+    VFormat(message, sizeof(message), format, 4);
+
+    if (client == 0)
+        PrintToServer("[summon] %s", message);
+    else if (IsClientInGame(client))
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] %s%s", isError ? "\x07FF6666" : "", message);
+}
+
+// Tells every player what the owner did. The server console sees no chat.
+void AnnounceMvM(int client, const char[] format, any ...)
+{
+    char message[256];
+    VFormat(message, sizeof(message), format, 3);
+
+    PrintToChatAll("\x01[\x07FF6600Summon\x01] \x0799FF99%s", message);
+    if (client == 0)
+        PrintToServer("[summon] %s", message);
+}
+
+int GetMvMResource()
+{
+    return FindEntityByClassname(-1, "tf_objective_resource");
+}
+
+int GetMvMWave()
+{
+    return GetEntProp(GetMvMResource(), Prop_Send, "m_nMannVsMachineWaveCount");
+}
+
+int GetMvMWaveTotal()
+{
+    return GetEntProp(GetMvMResource(), Prop_Send, "m_nMannVsMachineMaxWaveCount");
+}
+
+bool IsMvMWaveRunning()
+{
+    return GetEntProp(GetMvMResource(), Prop_Send, "m_bMannVsMachineBetweenWaves") == 0;
+}
+
+public Action Command_MvMWave(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    char value[8];
+    if (args == 1)
+        GetCmdArg(1, value, sizeof(value));
+
+    int total = GetMvMWaveTotal();
+    int wave = IsDecimalNumber(value, 3) ? StringToInt(value) : 0;
+    if (wave < 1 || wave > total)
+    {
+        ReplyMvM(client, true, "Usage: !wave <1-%d>. This is wave %d.", total, GetMvMWave());
+        return Plugin_Handled;
+    }
+
+    // The game's own command does all of it, but wants sv_cheats, so its
+    // cheat flag is off while it runs. ServerCommand only queues a command,
+    // and the queue runs in order, so the second one puts the flag back as
+    // soon as the first is done. The 1 gives players all the money of the
+    // waves before this one.
+    int flags = GetCommandFlags(MVM_JUMP_COMMAND);
+    if (flags == INVALID_FCVAR_FLAGS)
+    {
+        ReplyMvM(client, true, "The game's wave command is unavailable.");
+        return Plugin_Handled;
+    }
+    g_bMvMWaveJump = true;
+    SetCommandFlags(MVM_JUMP_COMMAND, flags & ~FCVAR_CHEAT);
+    ServerCommand("%s %d 1", MVM_JUMP_COMMAND, wave);
+    ServerCommand("sm_summon_wave_jump_done");
+
+    AnnounceMvM(client, "Changing to wave %d of %d.", wave, total);
+    return Plugin_Handled;
+}
+
+public Action Command_MvMWaveJumpDone(int args)
+{
+    g_bMvMWaveJump = false;
+    int flags = GetCommandFlags(MVM_JUMP_COMMAND);
+    if (flags != INVALID_FCVAR_FLAGS)
+        SetCommandFlags(MVM_JUMP_COMMAND, flags | FCVAR_CHEAT);
+    return Plugin_Handled;
+}
+
+public Action Command_MvMWaveStart(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    if (IsMvMWaveRunning())
+    {
+        ReplyMvM(client, true, "Wave %d is already running.", GetMvMWave());
+        return Plugin_Handled;
+    }
+
+    // Between waves, a restart starts the next wave without the ready-up.
+    ServerCommand("mp_restartgame_immediate 1");
+    AnnounceMvM(client, "Starting wave %d.", GetMvMWave());
+    return Plugin_Handled;
+}
+
+public Action Command_MvMWaveRestart(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    if (!IsMvMWaveRunning())
+    {
+        ReplyMvM(client, true, "No wave is running. Use !wave_start to start wave %d.", GetMvMWave());
+        return Plugin_Handled;
+    }
+
+    // During a wave, a restart does the same as losing it.
+    ServerCommand("mp_restartgame_immediate 1");
+    AnnounceMvM(client, "Restarting wave %d.", GetMvMWave());
+    return Plugin_Handled;
+}
+
+public Action Command_MvMAddCash(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    // The amount comes last, so a name with spaces needs no quotes.
+    char value[8];
+    if (args >= 1)
+        GetCmdArg(args, value, sizeof(value));
+    int amount = IsDecimalNumber(value, 5) ? StringToInt(value) : 0;
+    if (amount < 1 || amount > MAX_MVM_CASH)
+    {
+        ReplyMvM(client, true, "Usage: !addcash [player] <1-%d>. Without a player, everyone on RED gets it.", MAX_MVM_CASH);
+        return Plugin_Handled;
+    }
+
+    if (args == 1)
+    {
+        g_iMvMTeamCash = ClampMvMCash(g_iMvMTeamCash + amount);
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            if (IsMvMDefender(i))
+                AddMvMCash(i, amount);
+        }
+        AnnounceMvM(client, "Everyone on RED got $%d.", amount);
+        return Plugin_Handled;
+    }
+
+    char pattern[MAX_TARGET_LENGTH];
+    for (int i = 1; i < args; i++)
+    {
+        char part[MAX_TARGET_LENGTH];
+        GetCmdArg(i, part, sizeof(part));
+        Format(pattern, sizeof(pattern), "%s%s%s", pattern, i > 1 ? " " : "", part);
+    }
+
+    int targets[MAXPLAYERS + 1];
+    char targetName[MAX_TARGET_LENGTH];
+    bool isTranslated;
+    int targetCount = ProcessTargetString(
+        pattern, client, targets, sizeof(targets), COMMAND_FILTER_NO_IMMUNITY,
+        targetName, sizeof(targetName), isTranslated
+    );
+    if (targetCount <= 0)
+    {
+        ReplyToTargetError(client, targetCount);
+        return Plugin_Handled;
+    }
+
+    int given = 0;
+    int lastTarget = 0;
+    for (int i = 0; i < targetCount; i++)
+    {
+        if (!IsMvMDefender(targets[i]))
+            continue;
+
+        char key[32];
+        GetMvMCashKey(targets[i], key, sizeof(key));
+        int previous = 0;
+        g_mMvMPlayerCash.GetValue(key, previous);
+        g_mMvMPlayerCash.SetValue(key, ClampMvMCash(previous + amount));
+        AddMvMCash(targets[i], amount);
+        lastTarget = targets[i];
+        given++;
+    }
+
+    if (given == 0)
+        ReplyMvM(client, true, "Only players on RED can get cash.");
+    else if (given == 1)
+        AnnounceMvM(client, "%N got $%d.", lastTarget, amount);
+    else
+        AnnounceMvM(client, "%d players got $%d each.", given, amount);
+    return Plugin_Handled;
+}
+
+public Action Command_MvMCollectCash(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    int amount;
+    if (CollectMvMCash(client, amount))
+        AnnounceMvM(client, "Collected $%d.", amount);
+    else if (amount > 0)
+        ReplyMvM(client, true, "Someone on RED must be alive to collect the cash.");
+    else
+        ReplyMvM(client, false, "There is no cash to collect.");
+    return Plugin_Handled;
+}
+
+// Moves all cash on the map to a player on RED, who picks it up. The game
+// then shares it out and counts it like any other cash. Gets how much was on
+// the map, and returns false if there was none or nobody can pick it up.
+bool CollectMvMCash(int client, int &amount)
+{
+    amount = GetEntProp(GetMvMResource(), Prop_Send, "m_nMvMWorldMoney");
+    if (amount <= 0)
+        return false;
+
+    int collector = 0;
+    if (CanCollectMvMCash(client))
+        collector = client;
+    for (int i = 1; i <= MaxClients && collector == 0; i++)
+    {
+        if (CanCollectMvMCash(i))
+            collector = i;
+    }
+    if (collector == 0)
+        return false;
+
+    float position[3];
+    GetClientAbsOrigin(collector, position);
+    position[2] += 20.0;
+
+    int pack = -1;
+    while ((pack = FindEntityByClassname(pack, "item_currencypack*")) != -1)
+        TeleportEntity(pack, position, NULL_VECTOR, NULL_VECTOR);
+    return true;
+}
+
+// Bots cannot pick up cash.
+bool CanCollectMvMCash(int client)
+{
+    return IsMvMDefender(client) && !IsFakeClient(client) && IsPlayerAlive(client);
+}
+
+bool IsMvMDefender(int client)
+{
+    return client > 0 && IsClientInGame(client) && GetClientTeam(client) == TF_TEAM_RED;
+}
+
+public Action Command_MvMPanic(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    int robots = 0;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsClientInGame(i) && IsFakeClient(i) && GetClientTeam(i) == TF_TEAM_BLUE && IsPlayerAlive(i))
+        {
+            ForcePlayerSuicide(i);
+            robots++;
+        }
+    }
+
+    int tanks = DestroyMvMEntities("tank_boss");
+    DestroyMvMEntities("obj_sentrygun");
+    DestroyMvMEntities("obj_dispenser");
+    DestroyMvMEntities("obj_teleporter");
+
+    AnnounceMvM(
+        client, "Destroyed %d robot%s and %d tank%s.",
+        robots, robots == 1 ? "" : "s",
+        tanks, tanks == 1 ? "" : "s"
+    );
+
+    // They dropped their cash where they stood, so collect it as well.
+    CreateTimer(0.1, Timer_MvMPanicCash, client == 0 ? 0 : GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    return Plugin_Handled;
+}
+
+public Action Timer_MvMPanicCash(Handle timer, int userId)
+{
+    if (!IsMannVsMachine() || GetMvMResource() == -1)
+        return Plugin_Stop;
+
+    int client = GetClientOfUserId(userId);
+    int amount;
+    if (CollectMvMCash(client, amount))
+        AnnounceMvM(client, "Collected $%d.", amount);
+    return Plugin_Stop;
+}
+
+int DestroyMvMEntities(const char[] className)
+{
+    int destroyed = 0;
+    int entity = -1;
+    while ((entity = FindEntityByClassname(entity, className)) != -1)
+    {
+        if (GetEntProp(entity, Prop_Send, "m_iTeamNum") == TF_TEAM_RED)
+            continue;
+
+        DestroyMvMEntity(entity);
+        destroyed++;
+    }
+    return destroyed;
+}
+
+// Tanks and buildings both have this input. Destroyed this way, a tank
+// explodes and drops its cash as if players had destroyed it.
+void DestroyMvMEntity(int entity)
+{
+    SetVariantInt(MVM_DESTROY_DAMAGE);
+    AcceptEntityInput(entity, "RemoveHealth", entity, entity);
+}
+
+public Action Command_MvMKillTank(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    char value[8];
+    if (args >= 1)
+        GetCmdArg(1, value, sizeof(value));
+    int wanted = IsDecimalNumber(value, 3) ? StringToInt(value) : 0;
+    if (args > 1 || (args == 1 && wanted < 1))
+    {
+        ReplyMvM(client, true, "Usage: !kill_tank [number]. Without a number, it lists the tanks.");
+        return Plugin_Handled;
+    }
+
+    int count = 0;
+    int entity = -1;
+    while ((entity = FindEntityByClassname(entity, "tank_boss")) != -1)
+    {
+        count++;
+        if (args == 0)
+        {
+            ReplyMvM(
+                client, false, "Tank %d: %d of %d health",
+                count,
+                GetEntProp(entity, Prop_Data, "m_iHealth"),
+                GetEntProp(entity, Prop_Data, "m_iMaxHealth")
+            );
+        }
+        else if (count == wanted)
+        {
+            DestroyMvMEntity(entity);
+            AnnounceMvM(client, "Destroyed tank %d.", wanted);
+            return Plugin_Handled;
+        }
+    }
+
+    if (count == 0)
+        ReplyMvM(client, false, "There are no tanks on the map.");
+    else if (args == 1)
+        ReplyMvM(client, true, "There is no tank %d. Use !kill_tank to list them.", wanted);
+    return Plugin_Handled;
+}
+
+public Action Command_MvMMission(int client, int args)
+{
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    ArrayList missions = GetMvMMissions();
+    if (missions.Length == 0)
+    {
+        ReplyMvM(client, true, "No missions were found for this map.");
+    }
+    else if (args == 0)
+    {
+        ShowMvMMissions(client, missions, "Change Mission");
+    }
+    else
+    {
+        char name[MAX_MAP_NAME_LENGTH];
+        GetCmdArg(1, name, sizeof(name));
+        ArrayList matches = FindMvMMissions(missions, name);
+        if (args > 1 || matches.Length == 0)
+        {
+            ReplyMvM(client, true, "No mission matches that name. Use !mission to list this map's missions.");
+        }
+        else if (matches.Length == 1)
+        {
+            char mission[MAX_MAP_NAME_LENGTH];
+            matches.GetString(0, mission, sizeof(mission));
+            ChangeMvMMission(client, mission);
+        }
+        else
+        {
+            char title[MAX_MAP_NAME_LENGTH + 32];
+            Format(title, sizeof(title), "Missions matching \"%s\"", name);
+            ShowMvMMissions(client, matches, title);
+        }
+        delete matches;
+    }
+    delete missions;
+    return Plugin_Handled;
+}
+
+// Lists the current map's missions as population file names without ".pop",
+// the map's default one first. Like the game's own mission vote, this takes
+// every file named after the map and every file packed into the map.
+ArrayList GetMvMMissions()
+{
+    char mapName[PLATFORM_MAX_PATH];
+    GetCurrentMap(mapName, sizeof(mapName));
+
+    ArrayList missions = new ArrayList(ByteCountToCells(MAX_MAP_NAME_LENGTH));
+    AddMvMMissions(missions, mapName, "GAME", true);
+    AddMvMMissions(missions, mapName, "BSP", false);
+    missions.Sort(Sort_Ascending, Sort_String);
+
+    int normal = FindMapNameInList(missions, mapName);
+    if (normal > 0)
+    {
+        missions.Erase(normal);
+        missions.ShiftUp(0);
+        missions.SetString(0, mapName);
+    }
+    return missions;
+}
+
+void AddMvMMissions(ArrayList missions, const char[] mapName, const char[] pathId, bool mapPrefixOnly)
+{
+    DirectoryListing directory = OpenDirectory("scripts/population", true, pathId);
+    if (directory == null)
+        return;
+
+    int mapNameLength = strlen(mapName);
+    char fileName[PLATFORM_MAX_PATH];
+    FileType type;
+    while (directory.GetNext(fileName, sizeof(fileName), type))
+    {
+        int length = strlen(fileName) - 4;
+        if (type != FileType_File || length < 1 || !StrEqual(fileName[length], ".pop", false))
+            continue;
+        fileName[length] = '\0';
+
+        // The name goes into a server command, and anyone can make a map.
+        if (!IsSafeMapName(fileName))
+            continue;
+        if (mapPrefixOnly
+            && (strncmp(fileName, mapName, mapNameLength, false) != 0
+                || (fileName[mapNameLength] != '\0' && fileName[mapNameLength] != '_')))
+            continue;
+        if (FindMapNameInList(missions, fileName) == -1)
+            missions.PushString(fileName);
+    }
+    delete directory;
+}
+
+// Gets the name the game uses for a mission: "normal" for the map's default
+// one, and otherwise the part after the map's name.
+void GetMvMMissionLabel(const char[] mission, char[] label, int labelSize)
+{
+    char mapName[PLATFORM_MAX_PATH];
+    GetCurrentMap(mapName, sizeof(mapName));
+    int length = strlen(mapName);
+
+    if (StrEqual(mission, mapName, false))
+        strcopy(label, labelSize, "normal");
+    else if (strncmp(mission, mapName, length, false) == 0 && mission[length] == '_')
+        strcopy(label, labelSize, mission[length + 1]);
+    else
+        strcopy(label, labelSize, mission);
+}
+
+// Finds the mission by its full name or label, or else every mission whose
+// label contains the name.
+ArrayList FindMvMMissions(ArrayList missions, const char[] name)
+{
+    ArrayList matches = new ArrayList(ByteCountToCells(MAX_MAP_NAME_LENGTH));
+    char mission[MAX_MAP_NAME_LENGTH];
+    char label[MAX_MAP_NAME_LENGTH];
+    for (int i = 0; i < missions.Length; i++)
+    {
+        missions.GetString(i, mission, sizeof(mission));
+        GetMvMMissionLabel(mission, label, sizeof(label));
+        if (StrEqual(mission, name, false) || StrEqual(label, name, false))
+        {
+            matches.Clear();
+            matches.PushString(mission);
+            break;
+        }
+        if (StrContains(label, name, false) != -1)
+            matches.PushString(mission);
+    }
+    return matches;
+}
+
+void GetCurrentMvMMission(char[] mission, int missionSize)
+{
+    char path[PLATFORM_MAX_PATH];
+    GetEntPropString(GetMvMResource(), Prop_Send, "m_iszMvMPopfileName", path, sizeof(path));
+    ReplaceString(path, sizeof(path), ".pop", "", false);
+    strcopy(mission, missionSize, path[FindCharInString(path, '/', true) + 1]);
+}
+
+void ShowMvMMissions(int client, ArrayList missions, const char[] title)
+{
+    char current[MAX_MAP_NAME_LENGTH];
+    GetCurrentMvMMission(current, sizeof(current));
+
+    Menu menu = null;
+    if (client != 0)
+    {
+        menu = new Menu(MvMMissionMenuHandler);
+        menu.SetTitle("%s", title);
+    }
+
+    char mission[MAX_MAP_NAME_LENGTH];
+    char label[MAX_MAP_NAME_LENGTH + 16];
+    for (int i = 0; i < missions.Length; i++)
+    {
+        missions.GetString(i, mission, sizeof(mission));
+        GetMvMMissionLabel(mission, label, sizeof(label));
+        if (StrEqual(mission, current, false))
+            StrCat(label, sizeof(label), " (current)");
+
+        if (menu != null)
+            menu.AddItem(mission, label);
+        else
+            PrintToServer("[summon] Mission: %s", label);
+    }
+
+    if (menu != null)
+        menu.Display(client, 30);
+}
+
+public int MvMMissionMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        // The map or the owner can have changed while the menu was open.
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char mission[MAX_MAP_NAME_LENGTH];
+        menu.GetItem(param2, mission, sizeof(mission));
+        ArrayList missions = GetMvMMissions();
+        bool exists = FindMapNameInList(missions, mission) != -1;
+        delete missions;
+
+        if (exists)
+            ChangeMvMMission(param1, mission);
+        else
+            ReplyMvM(param1, true, "That mission is for another map.");
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+// mission must come from GetMvMMissions.
+void ChangeMvMMission(int client, const char[] mission)
+{
+    char label[MAX_MAP_NAME_LENGTH];
+    GetMvMMissionLabel(mission, label, sizeof(label));
+    ServerCommand("tf_mvm_popfile \"%s\"", mission);
+    AnnounceMvM(client, "Changing the mission to %s.", label);
+}
+
+// ----------------------------------------------------------------------------
+// Given cash
+//
+// The game keeps no record of cash that a plugin gives. It works out each
+// player's cash again from what the team collected and the player spent: when
+// a wave is restarted, lost, or changed, when a player joins RED, and when
+// they refund their upgrades. Summon adds the given cash back each time.
+// ----------------------------------------------------------------------------
+
+int ClampMvMCash(int amount)
+{
+    return amount > MAX_MVM_CASH ? MAX_MVM_CASH : amount;
+}
+
+void AddMvMCash(int client, int amount)
+{
+    int cash = GetEntProp(client, Prop_Send, "m_nCurrency") + amount;
+    SetEntProp(client, Prop_Send, "m_nCurrency", ClampMvMCash(cash));
+}
+
+// Keyed by account, so players who reconnect keep what they were given.
+void GetMvMCashKey(int client, char[] key, int keySize)
+{
+    if (IsFakeClient(client) || !GetClientAuthId(client, AuthId_SteamID64, key, keySize))
+        Format(key, keySize, "userid %d", GetClientUserId(client));
+}
+
+void ClearMvMCash()
+{
+    g_iMvMTeamCash = 0;
+    g_mMvMPlayerCash.Clear();
+}
+
+// Call this once each time the game has worked out the player's cash again.
+void RestoreMvMCash(int client)
+{
+    g_bMvMCashPending[client] = false;
+
+    char key[32];
+    GetMvMCashKey(client, key, sizeof(key));
+    int amount = 0;
+    g_mMvMPlayerCash.GetValue(key, amount);
+    amount += g_iMvMTeamCash;
+    if (amount > 0)
+        AddMvMCash(client, amount);
+}
+
+void RestoreMvMTeamCash()
+{
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsMvMDefender(i))
+            RestoreMvMCash(i);
+    }
+}
+
+bool HasGivenMvMCash()
+{
+    return (g_iMvMTeamCash > 0 || g_mMvMPlayerCash.Size > 0) && IsMannVsMachine();
+}
+
+public void Event_MvMRoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+    if (HasGivenMvMCash())
+        RestoreMvMTeamCash();
+}
+
+// Fired when the wave is changed and when a mission is loaded.
+public void Event_MvMResetStats(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!HasGivenMvMCash())
+        return;
+
+    // A mission starts over at its first wave, and so does the cash.
+    if (!g_bMvMWaveJump && GetMvMResource() != -1 && GetMvMWave() <= 1)
+        ClearMvMCash();
+    else
+        RestoreMvMTeamCash();
+}
+
+public void Event_MvMPlayerTeam(Event event, const char[] name, bool dontBroadcast)
+{
+    if (event.GetInt("team") != TF_TEAM_RED || event.GetBool("disconnect") || !HasGivenMvMCash())
+        return;
+
+    // The game can still set the player's cash after this event.
+    int userId = event.GetInt("userid");
+    int client = GetClientOfUserId(userId);
+    if (client > 0)
+    {
+        g_bMvMCashPending[client] = true;
+        RequestFrame(Frame_MvMJoinCash, userId);
+    }
+}
+
+public void Frame_MvMJoinCash(int userId)
+{
+    int client = GetClientOfUserId(userId);
+    if (IsMvMDefender(client) && g_bMvMCashPending[client])
+        RestoreMvMCash(client);
+}
+
+// The only team open to players is RED. When someone on RED picks a team again,
+// the game leaves them on RED but still sets their cash, without an event to
+// add the given cash back after. Ignoring the choice prevents that.
+public Action Listener_MvMJoinTeam(int client, const char[] command, int args)
+{
+    if (!IsMvMDefender(client) || !HasGivenMvMCash())
+        return Plugin_Continue;
+
+    char team[16];
+    GetCmdArg(1, team, sizeof(team));
+    return strncmp(team, "spectate", 8, false) == 0 ? Plugin_Continue : Plugin_Handled;
+}
+
+// A refund at an upgrade station arrives as this command. The game can ignore
+// it, but when it refunds the upgrades, it respawns the player at once.
+public Action OnClientCommandKeyValues(int client, KeyValues kv)
+{
+    g_iMvMRefundClient = 0;
+    g_bMvMRefunded = false;
+
+    char section[32];
+    if (HasGivenMvMCash()
+        && kv.GetSectionName(section, sizeof(section))
+        && StrEqual(section, "MVM_Respec", false))
+        g_iMvMRefundClient = client;
+    return Plugin_Continue;
+}
+
+public void OnClientCommandKeyValues_Post(int client, KeyValues kv)
+{
+    if (g_bMvMRefunded && client == g_iMvMRefundClient && IsMvMDefender(client))
+        RestoreMvMCash(client);
+    g_iMvMRefundClient = 0;
+    g_bMvMRefunded = false;
+}
+
+public void Event_MvMPlayerSpawn(Event event, const char[] name, bool dontBroadcast)
+{
+    if (g_iMvMRefundClient != 0 && GetClientOfUserId(event.GetInt("userid")) == g_iMvMRefundClient)
+        g_bMvMRefunded = true;
 }
 
 // ============================================================================

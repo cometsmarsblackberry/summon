@@ -214,6 +214,11 @@ class OwnerCommandPolicyTests(unittest.TestCase):
         command = "tf2_bpp_allow_midwave 1"
         self.assertEqual(command, validate_owner_command_line(command))
 
+    def test_owner_can_set_the_mvm_team_size(self):
+        # The plugin checks the size when the command runs.
+        command = "tf_mvm_defenders_team_size 10"
+        self.assertEqual(command, validate_owner_command_line(command))
+
     def test_checked_in_allowlist_limits_sourcetv_to_delay_password_and_details(self):
         # The plugin lets tv_port and tv_status only be read, and tv_password
         # only be set to a non-empty value.
