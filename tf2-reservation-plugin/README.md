@@ -81,6 +81,7 @@ These work only on [Mann vs. Machine](#mann-vs-machine) maps:
 | `!wave_start` | Start the next wave now, without the ready-up. |
 | `!wave_restart` | Restart the running wave. As after losing it, players go back to the upgrades they had when the wave before it ended, and get back the cash they spent since. |
 | `!addcash [player] <amount>` | Give a player cash, or everyone on RED when no player is named. |
+| `!removecash [player] <amount>` | Take cash from a player, or from everyone on RED when no player is named. Players who have less lose all they have. Upgrades they already bought stay. |
 | `!collect_cash` | Collect all cash on the map for the team. |
 | `!panic` | Destroy every robot and tank on the map, and the robots' buildings, and collect their cash. The wave goes on, so more robots can come. |
 | `!kill_tank [number]` | Destroy one tank. With no number, list the tanks and their health. |
@@ -506,10 +507,12 @@ passes on only names from that list.
 
 The game works out each player's cash again whenever a wave is changed,
 restarted, or lost, when a player joins RED, and when they refund their
-upgrades. It knows nothing of cash given with `!addcash`, so Summon keeps
-count and adds it back each time. Cash given to everyone also goes to players
-who join later. The count starts over with a new mission or map. The game
-gives no player more than 30000.
+upgrades. It knows nothing of cash given with `!addcash` or taken with
+`!removecash`, so Summon keeps count and gives or takes it again each time.
+What everyone got or lost also applies to players who join later. The count
+starts over with a new mission or map. No player has more than 30000, the
+game's limit, or less than 0. When a lost wave leaves a player with less cash
+than was taken from them, they do not owe the rest.
 
 ## Backend integration
 

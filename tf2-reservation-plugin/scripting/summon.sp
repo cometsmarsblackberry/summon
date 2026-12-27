@@ -6,7 +6,8 @@
  *           !changemap, !map, !config, !cfg, !restart, !command, !cmd, !rcon,
  *           !pause, !unpause
  *           On Mann vs. Machine maps: !wave, !wave_start, !wave_restart,
- *           !addcash, !collect_cash, !panic, !kill_tank, !mission
+ *           !addcash, !removecash, !collect_cash, !panic, !kill_tank,
+ *           !mission
  */
 
 #include <sourcemod>
@@ -21,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.26"
+#define PLUGIN_VERSION "1.6.27"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -228,13 +229,14 @@ bool g_bMapCatalogRequestPending = false;
 bool g_bMapCatalogCurrent = false;
 float g_fMapCatalogRetryAt = 0.0;
 
-// Cash given with !addcash on this mission: to everyone on RED, and to single
-// players by account.
+// Cash given with !addcash on this mission, less the cash taken with
+// !removecash: what everyone on RED got, and by account, what a player got
+// besides that. Below zero when more was taken than given.
 int g_iMvMTeamCash = 0;
 StringMap g_mMvMPlayerCash;
 // Players who just joined RED and still have to get theirs.
 bool g_bMvMCashPending[MAXPLAYERS + 1];
-// Set while !wave changes the wave, which keeps the given cash.
+// Set while !wave changes the wave, which keeps the given and taken cash.
 bool g_bMvMWaveJump = false;
 // The player whose upgrade refund the game is handling, and whether it went
 // through.
@@ -296,6 +298,7 @@ public void OnPluginStart()
     RegConsoleCmd("sm_wave_start", Command_MvMWaveStart, "Start the next wave now (owner only)");
     RegConsoleCmd("sm_wave_restart", Command_MvMWaveRestart, "Restart the current wave (owner only)");
     RegConsoleCmd("sm_addcash", Command_MvMAddCash, "Give cash to a player or everyone on RED (owner only)");
+    RegConsoleCmd("sm_removecash", Command_MvMRemoveCash, "Take cash from a player or everyone on RED (owner only)");
     RegConsoleCmd("sm_collect_cash", Command_MvMCollectCash, "Collect all cash on the map (owner only)");
     RegConsoleCmd("sm_panic", Command_MvMPanic, "Destroy all robots and tanks on the map (owner only)");
     RegConsoleCmd("sm_kill_tank", Command_MvMKillTank, "List the tanks, or destroy one (owner only)");
@@ -306,7 +309,7 @@ public void OnPluginStart()
         || !HookEventEx("player_team", Event_MvMPlayerTeam)
         || !HookEventEx("player_spawn", Event_MvMPlayerSpawn))
     {
-        LogError("[summon] Mann vs. Machine events not found; cash given with !addcash may not last");
+        LogError("[summon] Mann vs. Machine events not found; cash changed with !addcash or !removecash may not last");
     }
     AddCommandListener(Listener_MvMJoinTeam, "jointeam");
     AddCommandListener(Listener_MvMJoinTeam, "autoteam");
@@ -3457,8 +3460,20 @@ public Action Command_MvMWaveRestart(int client, int args)
 
 public Action Command_MvMAddCash(int client, int args)
 {
+    HandleMvMCashCommand(client, args, false);
+    return Plugin_Handled;
+}
+
+public Action Command_MvMRemoveCash(int client, int args)
+{
+    HandleMvMCashCommand(client, args, true);
+    return Plugin_Handled;
+}
+
+void HandleMvMCashCommand(int client, int args, bool remove)
+{
     if (!CanUseMvMCommand(client))
-        return Plugin_Handled;
+        return;
 
     // The amount comes last, so a name with spaces needs no quotes.
     char value[8];
@@ -3467,67 +3482,106 @@ public Action Command_MvMAddCash(int client, int args)
     int amount = IsDecimalNumber(value, 5) ? StringToInt(value) : 0;
     if (amount < 1 || amount > MAX_MVM_CASH)
     {
-        ReplyMvM(client, true, "Usage: !addcash [player] <1-%d>. Without a player, everyone on RED gets it.", MAX_MVM_CASH);
-        return Plugin_Handled;
+        ReplyMvM(
+            client, true, "Usage: !%s [player] <1-%d>. Without a player, everyone on RED %s it.",
+            remove ? "removecash" : "addcash", MAX_MVM_CASH, remove ? "loses" : "gets"
+        );
+        return;
     }
 
-    if (args == 1)
+    int targets[MAXPLAYERS + 1];
+    int targetCount = 0;
+    bool everyone = args == 1;
+    if (everyone)
     {
-        g_iMvMTeamCash = ClampMvMCash(g_iMvMTeamCash + amount);
         for (int i = 1; i <= MaxClients; i++)
         {
             if (IsMvMDefender(i))
-                AddMvMCash(i, amount);
+                targets[targetCount++] = i;
         }
-        AnnounceMvM(client, "Everyone on RED got $%d.", amount);
-        return Plugin_Handled;
+    }
+    else
+    {
+        targetCount = FindMvMCashTargets(client, args - 1, targets, sizeof(targets));
+        if (targetCount < 0)
+            return;
+        if (targetCount == 0)
+        {
+            ReplyMvM(client, true, "Only players on RED can %s cash.", remove ? "lose" : "get");
+            return;
+        }
     }
 
+    int changes[MAXPLAYERS + 1];
+    int mostTaken = 0;
+    bool same = true;
+    for (int i = 0; i < targetCount; i++)
+    {
+        changes[i] = ChangeMvMCash(targets[i], remove ? -amount : amount);
+        if (-changes[i] > mostTaken)
+            mostTaken = -changes[i];
+        if (changes[i] != changes[0])
+            same = false;
+    }
+    if (remove && mostTaken == 0)
+    {
+        ReplyMvM(client, true, "There is no unspent cash to remove.");
+        return;
+    }
+
+    // Players who join RED later also get the cash that others already spent,
+    // so take no more from them than from anyone here.
+    int counted = 0;
+    if (everyone)
+        counted = CountMvMTeamCash(remove ? -mostTaken : amount);
+    for (int i = 0; i < targetCount; i++)
+        CountMvMPlayerCash(targets[i], changes[i] - counted);
+
+    char who[MAX_NAME_LENGTH];
+    if (everyone)
+        strcopy(who, sizeof(who), "Everyone on RED");
+    else if (targetCount == 1)
+        GetClientName(targets[0], who, sizeof(who));
+    else
+        Format(who, sizeof(who), "%d players each", targetCount);
+
+    if (remove)
+        AnnounceMvM(client, "%s lost %s$%d.", who, same ? "" : "up to ", mostTaken);
+    else
+        AnnounceMvM(client, "%s got $%d.", who, amount);
+}
+
+// Finds the players on RED that the first nameArgs arguments name together.
+// Returns how many, or -1 after telling the caller that nobody matches.
+int FindMvMCashTargets(int client, int nameArgs, int[] targets, int maxTargets)
+{
     char pattern[MAX_TARGET_LENGTH];
-    for (int i = 1; i < args; i++)
+    for (int i = 1; i <= nameArgs; i++)
     {
         char part[MAX_TARGET_LENGTH];
         GetCmdArg(i, part, sizeof(part));
         Format(pattern, sizeof(pattern), "%s%s%s", pattern, i > 1 ? " " : "", part);
     }
 
-    int targets[MAXPLAYERS + 1];
     char targetName[MAX_TARGET_LENGTH];
     bool isTranslated;
-    int targetCount = ProcessTargetString(
-        pattern, client, targets, sizeof(targets), COMMAND_FILTER_NO_IMMUNITY,
+    int found = ProcessTargetString(
+        pattern, client, targets, maxTargets, COMMAND_FILTER_NO_IMMUNITY,
         targetName, sizeof(targetName), isTranslated
     );
-    if (targetCount <= 0)
+    if (found <= 0)
     {
-        ReplyToTargetError(client, targetCount);
-        return Plugin_Handled;
+        ReplyToTargetError(client, found);
+        return -1;
     }
 
-    int given = 0;
-    int lastTarget = 0;
-    for (int i = 0; i < targetCount; i++)
+    int defenders = 0;
+    for (int i = 0; i < found; i++)
     {
-        if (!IsMvMDefender(targets[i]))
-            continue;
-
-        char key[32];
-        GetMvMCashKey(targets[i], key, sizeof(key));
-        int previous = 0;
-        g_mMvMPlayerCash.GetValue(key, previous);
-        g_mMvMPlayerCash.SetValue(key, ClampMvMCash(previous + amount));
-        AddMvMCash(targets[i], amount);
-        lastTarget = targets[i];
-        given++;
+        if (IsMvMDefender(targets[i]))
+            targets[defenders++] = targets[i];
     }
-
-    if (given == 0)
-        ReplyMvM(client, true, "Only players on RED can get cash.");
-    else if (given == 1)
-        AnnounceMvM(client, "%N got $%d.", lastTarget, amount);
-    else
-        AnnounceMvM(client, "%d players got $%d each.", given, amount);
-    return Plugin_Handled;
+    return defenders;
 }
 
 public Action Command_MvMCollectCash(int client, int args)
@@ -3903,26 +3957,56 @@ void ChangeMvMMission(int client, const char[] mission)
 }
 
 // ----------------------------------------------------------------------------
-// Given cash
+// Given and taken cash
 //
-// The game keeps no record of cash that a plugin gives. It works out each
-// player's cash again from what the team collected and the player spent: when
-// a wave is restarted, lost, or changed, when a player joins RED, and when
-// they refund their upgrades. Summon adds the given cash back each time.
+// The game keeps no record of cash that a plugin gives or takes. It works out
+// each player's cash again from what the team collected and the player spent:
+// when a wave is restarted, lost, or changed, when a player joins RED, and
+// when they refund their upgrades. Summon makes its own changes again each
+// time.
 // ----------------------------------------------------------------------------
 
-int ClampMvMCash(int amount)
+int ClampMvMCash(int amount, int lowest)
 {
-    return amount > MAX_MVM_CASH ? MAX_MVM_CASH : amount;
+    if (amount > MAX_MVM_CASH)
+        return MAX_MVM_CASH;
+    return amount < lowest ? lowest : amount;
 }
 
-void AddMvMCash(int client, int amount)
+// Gives a player cash, or takes it when the amount is below zero. Returns how
+// much their cash really changed, since it stays between 0 and the game's
+// limit.
+int ChangeMvMCash(int client, int amount)
 {
-    int cash = GetEntProp(client, Prop_Send, "m_nCurrency") + amount;
-    SetEntProp(client, Prop_Send, "m_nCurrency", ClampMvMCash(cash));
+    int before = GetEntProp(client, Prop_Send, "m_nCurrency");
+    int after = ClampMvMCash(before + amount, 0);
+    SetEntProp(client, Prop_Send, "m_nCurrency", after);
+    return after - before;
 }
 
-// Keyed by account, so players who reconnect keep what they were given.
+// Returns how much the count changed, which its limit can make less than the
+// amount. The players' own counts make up for the rest.
+int CountMvMTeamCash(int amount)
+{
+    int before = g_iMvMTeamCash;
+    g_iMvMTeamCash = ClampMvMCash(before + amount, -MAX_MVM_CASH);
+    return g_iMvMTeamCash - before;
+}
+
+void CountMvMPlayerCash(int client, int amount)
+{
+    char key[32];
+    GetMvMCashKey(client, key, sizeof(key));
+    int count = 0;
+    g_mMvMPlayerCash.GetValue(key, count);
+    count += amount;
+    if (count == 0)
+        g_mMvMPlayerCash.Remove(key);
+    else
+        g_mMvMPlayerCash.SetValue(key, count);
+}
+
+// Keyed by account, so the count still applies to players who reconnect.
 void GetMvMCashKey(int client, char[] key, int keySize)
 {
     if (IsFakeClient(client) || !GetClientAuthId(client, AuthId_SteamID64, key, keySize))
@@ -3945,8 +4029,14 @@ void RestoreMvMCash(int client)
     int amount = 0;
     g_mMvMPlayerCash.GetValue(key, amount);
     amount += g_iMvMTeamCash;
-    if (amount > 0)
-        AddMvMCash(client, amount);
+    if (amount == 0)
+        return;
+
+    // After a lost wave, a player can have less cash than was taken. The rest
+    // is forgiven, or it would come out of cash they collect later.
+    int change = ChangeMvMCash(client, amount);
+    if (change > amount)
+        CountMvMPlayerCash(client, change - amount);
 }
 
 void RestoreMvMTeamCash()
@@ -3958,21 +4048,21 @@ void RestoreMvMTeamCash()
     }
 }
 
-bool HasGivenMvMCash()
+bool HasMvMCashChanges()
 {
-    return (g_iMvMTeamCash > 0 || g_mMvMPlayerCash.Size > 0) && IsMannVsMachine();
+    return (g_iMvMTeamCash != 0 || g_mMvMPlayerCash.Size > 0) && IsMannVsMachine();
 }
 
 public void Event_MvMRoundStart(Event event, const char[] name, bool dontBroadcast)
 {
-    if (HasGivenMvMCash())
+    if (HasMvMCashChanges())
         RestoreMvMTeamCash();
 }
 
 // Fired when the wave is changed and when a mission is loaded.
 public void Event_MvMResetStats(Event event, const char[] name, bool dontBroadcast)
 {
-    if (!HasGivenMvMCash())
+    if (!HasMvMCashChanges())
         return;
 
     // A mission starts over at its first wave, and so does the cash.
@@ -3984,7 +4074,7 @@ public void Event_MvMResetStats(Event event, const char[] name, bool dontBroadca
 
 public void Event_MvMPlayerTeam(Event event, const char[] name, bool dontBroadcast)
 {
-    if (event.GetInt("team") != TF_TEAM_RED || event.GetBool("disconnect") || !HasGivenMvMCash())
+    if (event.GetInt("team") != TF_TEAM_RED || event.GetBool("disconnect") || !HasMvMCashChanges())
         return;
 
     // The game can still set the player's cash after this event.
@@ -4006,10 +4096,10 @@ public void Frame_MvMJoinCash(int userId)
 
 // The only team open to players is RED. When someone on RED picks a team again,
 // the game leaves them on RED but still sets their cash, without an event to
-// add the given cash back after. Ignoring the choice prevents that.
+// make Summon's changes again after. Ignoring the choice prevents that.
 public Action Listener_MvMJoinTeam(int client, const char[] command, int args)
 {
-    if (!IsMvMDefender(client) || !HasGivenMvMCash())
+    if (!IsMvMDefender(client) || !HasMvMCashChanges())
         return Plugin_Continue;
 
     char team[16];
@@ -4025,7 +4115,7 @@ public Action OnClientCommandKeyValues(int client, KeyValues kv)
     g_bMvMRefunded = false;
 
     char section[32];
-    if (HasGivenMvMCash()
+    if (HasMvMCashChanges()
         && kv.GetSectionName(section, sizeof(section))
         && StrEqual(section, "MVM_Respec", false))
         g_iMvMRefundClient = client;
