@@ -1,7 +1,8 @@
 """Per-reservation expiry timers.
 
 Schedules an asyncio task per active reservation that fires at ends_at,
-immediately ending the reservation and destroying the instance.
+immediately ending the reservation. The instance is destroyed once its logs
+are uploaded.
 """
 
 import asyncio
@@ -168,8 +169,8 @@ async def _expiry_worker(
             clear_player_data(reservation_number)
 
             # Runtime-specific expiry. Instant keeps the slot leased until a
-            # stop acknowledgement/reconciliation; cloud is destroyed because
-            # no paid reservation time remains.
+            # stop acknowledgement/reconciliation; cloud is destroyed after
+            # uploading its logs because no paid reservation time remains.
             from app.services.runtime import end_reservation_runtime
             await end_reservation_runtime(
                 reservation,

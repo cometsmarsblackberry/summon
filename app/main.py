@@ -20,6 +20,7 @@ from app.models.setting import SiteSetting  # noqa: F401 — registers table wit
 from app.models.steam_trust_snapshot import SteamTrustSnapshot  # noqa: F401 — registers table with Base
 from app.models.trivia import TriviaFact  # noqa: F401 — registers table with Base
 from app.models.upload_link import UploadLink  # noqa: F401 — registers table with Base
+from app.services import log_upload
 from app.services.orchestrator import seed_default_locations
 from app.static_assets import (
     FingerprintedStaticFiles,
@@ -323,6 +324,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*fallback_recovery_tasks, return_exceptions=True)
     cloud_agent_task.cancel()
     await asyncio.gather(cloud_agent_task, return_exceptions=True)
+    await log_upload.cancel_all()
     retries = list(internal.cloud_retry_tasks)
     for task in retries:
         task.cancel()

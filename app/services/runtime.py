@@ -832,7 +832,9 @@ async def end_reservation_runtime(
     # Hourly cloud servers may return to the warm pool, while
     # per-second/expired servers are destroyed.
     from app.routers.internal import send_to_agent
+    from app.services import log_upload
     from app.services.orchestrator import (
+        can_join_warm_pool,
         destroy_instance,
         end_cancelled_boot_billing,
         is_hourly_billing,
@@ -848,11 +850,17 @@ async def end_reservation_runtime(
             reservation.reservation_number, cloud.id,
         )
         return True
+    hourly = await is_hourly_billing(reservation.location, db)
     if cloud and (was_active or had_started):
-        await send_to_agent(cloud.instance_id, {"type": "reservation.end"})
+        if at_expiry or not hourly or not can_join_warm_pool(cloud, _now()):
+            return await log_upload.end_and_delete(reservation, cloud, db, hourly=hourly)
+        await send_to_agent(cloud.instance_id, {
+            "type": "reservation.end",
+            "reservation_number": reservation.reservation_number,
+        })
     if at_expiry:
         return await destroy_instance(reservation.instance_id, db)
-    if await is_hourly_billing(reservation.location, db):
+    if hourly:
         if was_active or had_started:
             return await release_to_warm_pool(reservation.instance_id, db)
         # Still booting: released to the warm pool once ready, or handed to

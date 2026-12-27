@@ -1342,7 +1342,11 @@ async def handle_agent_message(instance_id: str, data: dict):
                     "error": data.get("error"),
                 })
         logger.debug(f"Agent {instance_id} RCON result: {data}")
-        
+
+    elif message_type == "reservation.ended":
+        from app.services import log_upload
+        log_upload.record_report(instance_id, data)
+
     else:
         logger.warning(f"Unknown message type from agent: {message_type}")
 

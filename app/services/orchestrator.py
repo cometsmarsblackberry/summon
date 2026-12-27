@@ -42,6 +42,10 @@ _AGENT_BINARY_PATH = Path(__file__).resolve().parents[2] / "static" / "tf2-agent
 # cleanup that destroys servers in the last minutes of their billing hour.
 HANDOVER_BILLING_MARGIN = timedelta(minutes=5)
 
+# Not worth keeping a server for less than this: the cleanup deletes it in the
+# last two minutes of its billing hour, and it first has to upload its logs.
+WARM_POOL_MIN_TIME = timedelta(minutes=3)
+
 _cloud_instance_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 
 
@@ -60,6 +64,14 @@ def next_billing_boundary(created_at: datetime, now: datetime) -> datetime:
         created_at = created_at.replace(tzinfo=timezone.utc)
     elapsed_hours = (now - created_at).total_seconds() / 3600
     return created_at + timedelta(hours=max(1, math.ceil(elapsed_hours)))
+
+
+def can_join_warm_pool(instance: CloudInstance, now: datetime) -> bool:
+    """Whether enough of the billing hour is left to keep the server for reuse."""
+    return bool(
+        instance.created_at
+        and next_billing_boundary(instance.created_at, now) > now + WARM_POOL_MIN_TIME
+    )
 
 
 async def get_admin_steam_ids(db: AsyncSession) -> list[str]:
@@ -940,8 +952,8 @@ async def release_to_warm_pool(instance_id: str, db: AsyncSession) -> bool:
         billing_end = next_billing_boundary(instance.created_at, now)
         instance.billing_hour_ends_at = billing_end.replace(tzinfo=None)  # naive for DB
 
-        if billing_end <= now + timedelta(minutes=2):
-            logger.info(f"Instance {instance_id} billing hour expires in <2min, destroying instead of warming")
+        if not can_join_warm_pool(instance, now):
+            logger.info(f"Instance {instance_id} billing hour is almost over, destroying instead of warming")
             await db.commit()
             return await destroy_instance(instance_id, db)
 
@@ -1099,6 +1111,7 @@ async def cleanup_expired_instances() -> int:
         Number of instances destroyed
     """
     from app.database import async_session_maker
+    from app.services import log_upload
     from datetime import timedelta
 
     # Expiring warm instances and failed boots whose provider deletion
@@ -1134,6 +1147,8 @@ async def cleanup_expired_instances() -> int:
             .where(CloudInstance.billing_hour_ends_at != None)
         )
         for instance in safety_result.scalars().all():
+            if log_upload.is_waiting(instance.id):
+                continue
             logger.info(f"Safety-net: destroying stuck instance {instance.id} (reservation ENDED, billing expiring)")
             if await destroy_instance(instance.id, db):
                 destroyed += 1

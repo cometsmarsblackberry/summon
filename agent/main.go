@@ -307,7 +307,7 @@ func handleMessages(client *websocket.Client) {
 			handleUploadSettings(msg)
 		case "reservation.end":
 			log.Println("Received reservation.end command")
-			handleReservationEnd()
+			handleReservationEnd(msg, client)
 		default:
 			log.Printf("Unknown message type: %s", baseMsg.Type)
 		}
@@ -627,7 +627,47 @@ func runHeartbeat(client *websocket.Client, interval time.Duration) {
 	}
 }
 
-func handleReservationEnd() {
+// Time to copy the logs out of the container and upload them.
+const logUploadTime = 8 * time.Second
+
+// endWait returns how long to wait for players to be kicked before the logs are
+// copied. When the backend is about to delete this server, the wait gets
+// shorter so that the upload still fits. A zero deadline means it is kept.
+func endWait(now, deadline time.Time) time.Duration {
+	const kickWait = 10 * time.Second
+	if deadline.IsZero() {
+		return kickWait
+	}
+	return max(0, min(kickWait, deadline.Add(-logUploadTime).Sub(now)))
+}
+
+func handleReservationEnd(msg []byte, client *websocket.Client) {
+	var end struct {
+		ReservationNumber int `json:"reservation_number"`
+		// How long the backend waits for the report below before it deletes
+		// this server. Zero when it keeps the server for another reservation.
+		DeleteInSeconds int `json:"delete_in_seconds"`
+	}
+	if err := json.Unmarshal(msg, &end); err != nil {
+		log.Printf("Failed to parse reservation.end message: %v", err)
+	}
+	var deadline time.Time
+	if end.DeleteInSeconds > 0 {
+		deadline = time.Now().Add(time.Duration(end.DeleteInSeconds) * time.Second)
+	}
+	// The backend deletes the server as soon as it gets this.
+	report := func(err error) {
+		message := map[string]interface{}{
+			"type": "reservation.ended", "reservation_number": end.ReservationNumber,
+		}
+		if err != nil {
+			message["error"] = err.Error()
+		}
+		if sendErr := client.Send(message); sendErr != nil {
+			log.Printf("Failed to report the end of the reservation: %v", sendErr)
+		}
+	}
+
 	containerID := ""
 	rconPassword := ""
 	var cfg *boot.ReservationConfig
@@ -643,11 +683,14 @@ func handleReservationEnd() {
 
 	if containerID == "" || rconPassword == "" {
 		log.Println("Cannot handle reservation.end: container or config not available")
+		report(nil)
 		return
 	}
 
 	// Trigger the plugin's end sequence via RCON
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(
+		context.Background(), max(time.Second, endWait(time.Now(), deadline)),
+	)
 	defer cancel()
 
 	err := podmanClient.ExecInContainer(ctx, containerID, []string{
@@ -664,15 +707,15 @@ func handleReservationEnd() {
 	}
 
 	// Wait for kicks to complete
-	time.Sleep(10 * time.Second)
+	time.Sleep(endWait(time.Now(), deadline))
 
 	// Copy logs from container before stopping (container has --rm, filesystem
 	// is lost on stop). The podman cp is a fast local operation.
 	var logTmpDir string
+	var copyErr error
 	logSequence := bootSeq
 	if cfg != nil && cfg.S3Config.Configured() && logSequence != nil {
 		copyContext, copyCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		var copyErr error
 		logTmpDir, copyErr = logSequence.CollectLogs(copyContext)
 		copyCancel()
 		if copyErr != nil {
@@ -680,18 +723,28 @@ func handleReservationEnd() {
 		}
 	}
 
-	handleContainerStop()
-
-	// Upload to S3 in a background goroutine after the container is stopped.
-	// The agent still runs on the cloud instance; destroying it before the
-	// upload finishes loses the logs.
-	if logTmpDir != "" {
-		go func() {
+	upload := func() {
+		uploadErr := copyErr
+		if logTmpDir != "" {
 			uploadContext, uploadCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer uploadCancel()
-			if err := logSequence.UploadCollectedLogs(uploadContext, logTmpDir); err != nil {
-				log.Printf("S3 log upload failed: %v", err)
+			if uploadErr = logSequence.UploadCollectedLogs(uploadContext, logTmpDir); uploadErr != nil {
+				log.Printf("S3 log upload failed: %v", uploadErr)
 			}
-		}()
+		}
+		report(uploadErr)
 	}
+
+	// Stopping the container can take 10 seconds, which a server about to be
+	// deleted does not have.
+	if !deadline.IsZero() {
+		upload()
+		handleContainerStop()
+		return
+	}
+
+	// The server is kept: free it for the next reservation and upload in the
+	// background.
+	handleContainerStop()
+	go upload()
 }
