@@ -92,14 +92,20 @@ async def _replay(
     return reservation
 
 
-async def _check_eligibility(user: User, db: AsyncSession, captcha_token: str | None) -> None:
+async def _check_eligibility(
+    user: User, db: AsyncSession, captcha_token: str | None, *, require_fresh_trust: bool,
+) -> None:
     from app.services.captcha import requires_captcha, verify_captcha
-    from app.services.steam_trust import check_steam_trust, SteamTrustBlocked
+    from app.services.steam_trust import check_steam_trust, SteamTrustBlocked, SteamTrustUnavailable
 
     if user.is_banned:
         raise BookingError(403, "account_forbidden", t("errors.banned"))
     try:
-        await check_steam_trust(user, db)
+        await check_steam_trust(user, db, require_fresh=require_fresh_trust)
+    except SteamTrustUnavailable as exc:
+        raise BookingError(
+            503, "steam_unavailable", "Could not verify this Steam account. Try again later.",
+        ) from exc
     except SteamTrustBlocked as exc:
         raise BookingError(403, "steam_trust", exc.message) from exc
 
@@ -174,7 +180,7 @@ async def book_reservation(
     if identity and (previous := await _replay(db, user_id, identity)):
         return previous
 
-    await _check_eligibility(user, db, captcha_token)
+    await _check_eligibility(user, db, captcha_token, require_fresh_trust=identity is not None)
     enabled = {loc.code: loc for loc in await get_enabled_locations(db)}
     if not locations or any(code not in enabled for code in locations):
         raise BookingError(400, "invalid_location", t("errors.invalid_location", locations=", ".join(enabled)))

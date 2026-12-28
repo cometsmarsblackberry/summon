@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from functools import lru_cache
+from ipaddress import IPv4Address
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
@@ -76,6 +77,17 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def _is_sdr_address(address: str | None) -> bool:
+    # Both runtimes can store the host's public fallback address in sdr_ip.
+    # Only Steam FakeIPs in 169.254.0.0/16 may be shared through this API.
+    if not address:
+        return False
+    try:
+        return IPv4Address(address).is_link_local
+    except ValueError:
+        return False
+
+
 def _info(reservation: Reservation) -> ReservationInfo:
     # The website's owner response includes credentials. Build an explicit
     # status view here, including on creation and on idempotent replays.
@@ -116,7 +128,12 @@ async def create_booking(
     principal: ApiPrincipal = Depends(require_scope("create")),
     db: AsyncSession = Depends(get_db),
 ) -> ReservationInfo:
-    """Reserve now. Retry the identical request with the same key after a timeout."""
+    """Reserve now. Retry the identical request with the same key after a timeout.
+
+    If all requested locations are full, the response is HTTP 409 with code
+    `capacity`. A temporary failure to refresh required Steam data returns
+    HTTP 503 with code `steam_unavailable`.
+    """
     if len(request.headers.getlist("idempotency-key")) != 1:
         raise HTTPException(400, detail={
             "code": "invalid_key", "message": "Supply one Idempotency-Key header.",
@@ -136,6 +153,8 @@ async def create_booking(
         if exc.code == "existing_reservation":
             # The other booking may belong to a different integration.
             detail["message"] = "This account already has an open reservation."
+        elif exc.code == "location_capacity":
+            detail = {"code": "capacity", "message": "No server is available in these locations."}
         raise HTTPException(exc.status, detail=detail, headers=exc.headers) from exc
     info = _info(reservation)
     response.headers["Location"] = info.status_url
@@ -158,7 +177,10 @@ async def booking_join(
     principal: ApiPrincipal = Depends(require_scope("join")),
     db: AsyncSession = Depends(get_db),
 ) -> JoinInfo:
-    """Return the current player and SourceTV connection details for a live reservation.
+    """Return player and SourceTV connection details over Steam Datagram Relay.
+
+    Without a relay address this returns HTTP 409 with code `not_joinable`,
+    even when direct connections are enabled on the server.
 
     The player password lets anyone in, including as an undelayed spectator, so
     give it only to the players. SourceTV runs behind tv_delay and can be shown
@@ -167,16 +189,17 @@ async def booking_join(
     reservation = await _owned_reservation(reservation_id, principal, db)
     if (
         reservation.status != ReservationStatus.ACTIVE
+        or reservation.ended_at is not None
         or _utc(reservation.ends_at) <= datetime.now(timezone.utc)
-        or not reservation.sdr_ip
-        or not reservation.sdr_port
+        or not _is_sdr_address(reservation.sdr_ip)
+        or not 1 <= (reservation.sdr_port or 0) <= 65535
         or not reservation.password
     ):
         raise HTTPException(409, detail={
             "code": "not_joinable", "message": "The server is not available to join.",
         })
     sourcetv = None
-    if reservation.sdr_tv_port and reservation.tv_password:
+    if 1 <= (reservation.sdr_tv_port or 0) <= 65535 and reservation.tv_password:
         sourcetv = SourceTVInfo(
             address=reservation.sdr_ip, port=reservation.sdr_tv_port,
             password=reservation.tv_password,

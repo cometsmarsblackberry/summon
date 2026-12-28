@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import func, select
@@ -25,6 +25,10 @@ class SteamTrustBlocked(Exception):
     def __init__(self, message: str):
         self.message = message
         super().__init__(message)
+
+
+class SteamTrustUnavailable(Exception):
+    """Steam could not provide fresh data for an enabled check."""
 
 
 async def fetch_player_bans(steam_id: str) -> dict | None:
@@ -88,8 +92,16 @@ async def fetch_tf2_ownership(steam_id: str) -> tuple[dict | None, bool | None]:
         return None, None
 
 
-def steam_trust_needs_refresh(user, trust: dict) -> bool:
-    """Return True if any enabled trust check lacks cached data."""
+def steam_trust_needs_refresh(user, trust: dict, *, check_age: bool = True) -> bool:
+    """Refresh missing fields and, for login and API bookings, day-old data."""
+    if check_age:
+        updated = user.steam_data_updated_at
+        if updated is None:
+            return True
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - updated >= timedelta(days=1):
+            return True
     if trust["min_account_age_days"] > 0 and user.steam_account_created_at is None:
         return True
     if trust["min_tf2_hours"] > 0 and user.tf2_playtime_hours is None:
@@ -103,7 +115,7 @@ def steam_trust_needs_refresh(user, trust: dict) -> bool:
     return False
 
 
-async def update_user_steam_trust(user, player_summary: dict, db: AsyncSession) -> None:
+async def update_user_steam_trust(user, player_summary: dict, db: AsyncSession, trust: dict) -> None:
     """Fetch bans + TF2 data concurrently and update cached trust fields.
 
     Important behavior: when TF2 playtime/ownership isn't accessible (often due to
@@ -141,8 +153,9 @@ async def update_user_steam_trust(user, player_summary: dict, db: AsyncSession) 
         user.profile_public = visibility == 3
 
     # VAC ban
-    if bans_data is not None:
-        user.has_vac_ban = bans_data.get("VACBanned", False)
+    vac_banned = bans_data.get("VACBanned") if bans_data else None
+    if vac_banned is not None:
+        user.has_vac_ban = vac_banned
 
     # TF2 ownership & hours
     if tf2_accessible is True:
@@ -165,11 +178,19 @@ async def update_user_steam_trust(user, player_summary: dict, db: AsyncSession) 
     did_observe_anything = (
         timecreated is not None
         or visibility is not None
-        or bans_data is not None
+        or vac_banned is not None
         or tf2_accessible is True
     )
     if did_observe_anything:
-        user.steam_data_updated_at = now
+        # A successful profile lookup cannot renew a cached ban or ownership
+        # result when that part of the Steam request failed.
+        complete = (
+            (not trust["min_account_age_days"] or bool(timecreated))
+            and (not trust["require_public_profile"] or visibility is not None)
+            and (not trust["block_vac_banned"] or vac_banned is not None)
+            and (not (trust["min_tf2_hours"] or trust["require_tf2_ownership"]) or tf2_accessible is True)
+        )
+        user.steam_data_updated_at = now if complete else None
 
     new_values = {
         "steam_account_created_at": _as_utc(user.steam_account_created_at),
@@ -231,22 +252,26 @@ async def update_user_steam_trust(user, player_summary: dict, db: AsyncSession) 
     await db.commit()
 
 
-async def check_steam_trust(user, db: AsyncSession) -> None:
+async def check_steam_trust(user, db: AsyncSession, *, require_fresh: bool = False) -> None:
     """Evaluate enabled trust checks; raise SteamTrustBlocked on failure.
 
-    If cached data is missing for an enabled check, re-fetches from Steam
-    before failing so users don't need a logout/login cycle.
+    API clients can book without a recent login, so they also need the
+    login refresh policy whenever an enabled check depends on Steam.
     """
     trust = await get_steam_trust_settings(db)
 
-    # Re-fetch from Steam if any enabled check lacks cached data
-    if steam_trust_needs_refresh(user, trust):
+    check_age = require_fresh and any(trust.values())
+    if steam_trust_needs_refresh(user, trust, check_age=check_age):
         try:
             from app.routers.auth import get_steam_player_info
             player_info = await get_steam_player_info(user.steam_id)
-            await update_user_steam_trust(user, player_info, db)
+            await update_user_steam_trust(user, player_info, db, trust)
         except Exception:
             logger.warning("Failed to refresh Steam trust data for %s", user.steam_id, exc_info=True)
+            if require_fresh:
+                raise SteamTrustUnavailable from None
+        if require_fresh and steam_trust_needs_refresh(user, trust):
+            raise SteamTrustUnavailable
 
     # Account age
     min_age = trust["min_account_age_days"]

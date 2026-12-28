@@ -4,7 +4,7 @@ import hashlib
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.config import get_settings
 from app.database import Base, get_db
 from app.main import app
-from app.models import Reservation, ReservationStatus, User
+from app.models import EnabledLocation, Reservation, ReservationStatus, SiteSetting, User
+from app.models.instance import GameMap
 from app.routers.auth import _session_serializer
 
 
@@ -45,7 +46,7 @@ class ReservationAccessTests(unittest.IsolatedAsyncioTestCase):
         self.settings = get_settings()
         self.enterContext(patch.multiple(
             self.settings, api_clients=clients(*OPERATIONS), admin_steam_ids="",
-            beta_mode=True, beta_allowlist_steam_ids=STEAM_ID,
+            beta_mode=True, beta_allowlist_steam_ids=STEAM_ID, hcaptcha_site_key="",
         ))
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         self.addAsyncCleanup(engine.dispose)
@@ -164,6 +165,22 @@ class ReservationAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(40001, join["port"])
         self.assertIsNone(join["sourcetv"])
 
+    async def test_join_never_publishes_a_direct_address_as_a_relay(self):
+        # Both cloud and Instant can store a public fallback in sdr_ip.
+        for direct in (False, True):
+            for address in ("203.0.113.8", "169.254.1.999", "169.254.example", "::1"):
+                with self.subTest(direct=direct, address=address):
+                    await self.update_booking(enable_direct_connect=direct, sdr_ip=address)
+                    await self.request("join", 409, "not_joinable")
+
+    async def test_join_requires_valid_player_and_sourcetv_ports(self):
+        for port in (-1, 0, 65536):
+            with self.subTest(port=port):
+                await self.update_booking(sdr_port=port)
+                await self.request("join", 409, "not_joinable")
+                await self.update_booking(sdr_port=40001, sdr_tv_port=port)
+                self.assertIsNone((await self.request("join", 200))["sourcetv"])
+
     async def test_join_denies_unready_ended_and_expired_servers_even_with_a_direct_ip(self):
         for state in (ReservationStatus.PENDING, ReservationStatus.PROVISIONING, ReservationStatus.ENDED):
             with self.subTest(state=state):
@@ -171,7 +188,91 @@ class ReservationAccessTests(unittest.IsolatedAsyncioTestCase):
                 await self.request("join", 409)
         await self.update_booking(status=ReservationStatus.ACTIVE, sdr_ip=None)
         await self.request("join", 409)
-        await self.update_booking(sdr_ip="169.254.1.2", sdr_port=None)
+        await self.update_booking(sdr_ip="169.254.1.2", ended_at=datetime.now(timezone.utc))
+        await self.request("join", 409)
+        await self.update_booking(ended_at=None, sdr_port=None)
         await self.request("join", 409)
         await self.update_booking(sdr_port=40001, ends_at=datetime.now(timezone.utc) - timedelta(seconds=5))
         await self.request("join", 409)
+
+    async def prepare_creation(self):
+        await self.update_booking(status=ReservationStatus.ENDED)
+        async with self.sessions() as db:
+            db.add_all([
+                EnabledLocation(code="europe", name="Europe"),
+                EnabledLocation(code="asia", name="Asia"),
+                GameMap(name="cp_badlands", display_name="Badlands"),
+            ])
+            await db.commit()
+
+    async def test_capacity_code_is_specific_to_v1(self):
+        await self.prepare_creation()
+        response = await self.http.post(
+            ROOT, headers={"Idempotency-Key": "all-full"}, json={"locations": ["asia", "europe"]},
+        )
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("capacity", response.json()["detail"]["code"])
+        self.http.cookies.set("session", _session_serializer().dumps(
+            {"user_id": 1, "steam_id": STEAM_ID}
+        ))
+        response = await self.http.post("/api/reservations", json={"location": "europe"})
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("location_capacity", response.json()["detail"]["code"])
+
+    async def prepare_vac_check(self, age):
+        await self.prepare_creation()
+        async with self.sessions() as db:
+            db.add(SiteSetting(key="steam_block_vac_banned", value="true"))
+            user = await db.get(User, 1)
+            user.has_vac_ban = False
+            user.steam_data_updated_at = datetime.now(timezone.utc) - age if age else None
+            await db.commit()
+        self.summary = self.enterContext(patch(
+            "app.routers.auth.get_steam_player_info", return_value={"communityvisibilitystate": 3},
+        ))
+        self.bans = self.enterContext(patch(
+            "app.services.steam_trust.fetch_player_bans", return_value={"VACBanned": True},
+        ))
+        self.enterContext(patch("app.services.steam_trust.fetch_tf2_ownership", return_value=(None, None)))
+
+    async def test_create_refreshes_stale_trust_before_booking(self):
+        await self.prepare_vac_check(timedelta(days=60))
+        await self.request("create", 403, "steam_trust")
+        self.bans.assert_awaited_once_with(STEAM_ID)
+        await self.request("create", 403, "steam_trust")
+        self.bans.assert_awaited_once()
+
+    async def test_create_uses_recent_trust_without_contacting_steam(self):
+        await self.prepare_vac_check(timedelta(hours=23))
+        await self.request("create", 409, "capacity")
+        self.summary.assert_not_awaited()
+        self.bans.assert_not_awaited()
+
+    async def test_partial_refresh_cannot_renew_stale_ban_data(self):
+        await self.prepare_vac_check(None)
+        self.bans.return_value = None
+        await self.request("create", 503, "steam_unavailable")
+        self.bans.return_value = {"VACBanned": True}
+        await self.request("create", 403, "steam_trust")
+        self.assertEqual(2, self.bans.await_count)
+
+    async def test_refresh_failure_does_not_authorize_a_stale_account(self):
+        await self.prepare_vac_check(timedelta(hours=25))
+        self.summary.side_effect = httpx.ConnectError("Steam unavailable")
+        await self.request("create", 503, "steam_unavailable")
+
+    async def test_replay_does_not_require_fresh_trust_or_another_server(self):
+        from app.services.runtime import RuntimeCapacity
+
+        await self.prepare_vac_check(timedelta(hours=23))
+        with (
+            patch("app.services.booking.ensure_location_capacity", return_value=RuntimeCapacity(0, 1)),
+            patch("app.services.booking.provision_reservation_background", new=AsyncMock()) as start,
+        ):
+            created = await self.request("create", 202)
+            async with self.sessions() as db:
+                (await db.get(User, 1)).steam_data_updated_at = None
+                await db.commit()
+            self.assertEqual(created, await self.request("create", 202))
+            start.assert_awaited_once()
+            self.summary.assert_not_awaited()

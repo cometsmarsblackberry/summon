@@ -358,24 +358,11 @@ async def auth_callback(
     # Update Steam trust data if stale or missing
     try:
         from app.services.settings import get_steam_trust_settings
+        from app.services.steam_trust import steam_trust_needs_refresh, update_user_steam_trust
+
         trust_settings = await get_steam_trust_settings(db)
-
-        from app.services.steam_trust import steam_trust_needs_refresh
-        missing_required = steam_trust_needs_refresh(user, trust_settings)
-
-        should_update = (
-            missing_required
-            or
-            user.steam_data_updated_at is None
-            or (datetime.now(timezone.utc) - (
-                user.steam_data_updated_at.replace(tzinfo=timezone.utc)
-                if user.steam_data_updated_at.tzinfo is None
-                else user.steam_data_updated_at
-            )) > timedelta(hours=24)
-        )
-        if should_update:
-            from app.services.steam_trust import update_user_steam_trust
-            await update_user_steam_trust(user, player_info, db)
+        if steam_trust_needs_refresh(user, trust_settings):
+            await update_user_steam_trust(user, player_info, db, trust_settings)
     except Exception:
         logger.warning("Failed to update Steam trust data for %s", user.steam_id, exc_info=True)
 
