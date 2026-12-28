@@ -17,6 +17,7 @@ from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.sql import ColumnElement
 
 from app.config import get_settings
 from app.models.instance import CloudInstance, EnabledLocation, LocationProvider, Provider
@@ -98,7 +99,7 @@ def is_instant_reservation(reservation: Reservation) -> bool:
 async def update_provisioning_reservation(
     reservation: Reservation,
     db: AsyncSession,
-    *,
+    *conditions: ColumnElement[bool],
     allow_active: bool = False,
     **changes: Any,
 ) -> bool:
@@ -113,7 +114,7 @@ async def update_provisioning_reservation(
         allowed = (ReservationStatus.ACTIVE,)
     result = await db.execute(
         update(Reservation)
-        .where(Reservation.id == reservation.id, Reservation.status.in_(allowed))
+        .where(Reservation.id == reservation.id, Reservation.status.in_(allowed), *conditions)
         .values(**changes)
         .returning(Reservation)
         .execution_options(synchronize_session=False, populate_existing=True)

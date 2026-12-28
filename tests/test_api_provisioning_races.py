@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -13,9 +14,10 @@ from app.database import Base
 from app.models import (
     CloudCreationAttempt, CloudInstance, EnabledLocation, EndReason, InstantAssignment,
     InstantHost, InstantSlot, LocationProvider, Provider, Reservation, ReservationStatus,
-    SiteSetting,
+    SiteSetting, User,
 )
-from app.services import orchestrator, runtime
+from app.routers import internal, reservations
+from app.services import booking, orchestrator, runtime
 from app.services.cloud_provider import CloudProviderError
 
 
@@ -30,13 +32,14 @@ class ProvisioningCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.worker = await self.enterAsyncContext(self.sessions())
         now = datetime.now(timezone.utc)
         self.reservation = Reservation(
-            id=1, reservation_number=1, location="fra", status=ReservationStatus.PENDING,
+            id=1, reservation_number=1, user_id=1, location="fra", status=ReservationStatus.PENDING,
             starts_at=now, ends_at=now + timedelta(hours=1),
             password="pw", rcon_password="rcon", tv_password="tv", motd_token="token",
             logsecret="log",
         )
         self.worker.add_all([
             self.reservation,
+            User(id=1, steam_id="76561198000000001", display_name="Owner"),
             Provider(code="vultr", name="Vultr"),
             EnabledLocation(code="fra", name="Frankfurt", provider="vultr", provider_region="fra"),
             LocationProvider(location_code="fra", provider_code="vultr", provider_region="fra"),
@@ -54,10 +57,7 @@ class ProvisioningCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def cancel(self):
         async with self.sessions() as owner:
             reservation = await owner.get(Reservation, 1)
-            reservation.status = ReservationStatus.ENDED
-            reservation.end_reason = EndReason.OWNER
-            reservation.ended_at = datetime.now(timezone.utc)
-            await owner.commit()
+            await booking.end_booking(reservation, await owner.get(User, 1), owner, idempotent=True)
 
     async def assert_ended(self):
         async with self.sessions() as reader:
@@ -77,6 +77,123 @@ class ProvisioningCancellationTests(unittest.IsolatedAsyncioTestCase):
         await self.worker.commit()
         await self.assert_ended()
         self.assertEqual(1, await runtime.count_available_instant_slots("fra", self.worker))
+
+    async def test_cancel_during_instant_ready_stops_the_container(self):
+        assignment = await runtime.claim_instant_slot(self.reservation, self.worker)
+        with (
+            patch.object(internal, "send_instant_command", return_value=True) as send,
+            patch("app.services.timer.schedule_expiry_timer") as schedule,
+        ):
+            # The host reader already has the reservation and assignment in memory.
+            await self.cancel()
+            send.reset_mock()
+            await internal._handle_instant_ready(
+                assignment, self.reservation,
+                {"container_id": "late", "sdr_ip": "169.254.1.1", "sdr_port": 30001},
+                self.worker,
+            )
+            schedule.assert_not_called()
+            self.assertEqual("server.stop", send.await_args.args[1]["type"])
+            await internal._handle_instant_stopped(assignment, {}, self.worker)
+        await self.assert_cancelled_start()
+
+    async def test_restart_in_flight_cannot_reopen_a_cancelled_booking(self):
+        self.reservation.status = ReservationStatus.ACTIVE
+        await self.worker.commit()
+
+        async def restart(*args):
+            await self.cancel()
+            return True
+
+        with (
+            patch.object(reservations, "restart_reservation_runtime", side_effect=restart),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            await reservations.restart_reservation_endpoint(
+                1, await self.worker.get(User, 1), self.worker,
+            )
+        self.assertEqual(400, raised.exception.status_code)
+        await self.worker.refresh(self.reservation)
+        self.assertEqual(ReservationStatus.ENDED, self.reservation.status)
+        self.assertEqual("pw", self.reservation.password)
+
+    async def assert_cancelled_start(self):
+        async with self.sessions() as db:
+            reservation = await db.get(Reservation, 1)
+            self.assertEqual(ReservationStatus.ENDED, reservation.status)
+            self.assertEqual(EndReason.OWNER, reservation.end_reason)
+            self.assertIsNotNone(reservation.ended_at)
+            self.assertIsNone(reservation.started_at)
+            self.assertIsNone(reservation.sdr_ip)
+
+    async def prepare_cloud_start(self):
+        self.reservation.status = ReservationStatus.PROVISIONING
+        self.reservation.instance_id = "vm"
+        self.worker.add(CloudInstance(
+            id="vm", instance_id="agent", location="fra", provider_code="vultr",
+            provider_region="fra", auth_token="secret", current_reservation_id=1,
+        ))
+        await self.worker.commit()
+
+    async def test_cancel_during_cloud_ready_releases_the_hourly_server(self):
+        await self.prepare_cloud_start()
+
+        async def lookup(*args):
+            await self.cancel()
+            return "203.0.113.1"
+
+        with (
+            patch.object(internal, "async_session_maker", self.sessions),
+            patch.object(internal, "_fetch_provider_public_ip", side_effect=lookup),
+            patch.object(internal, "send_container_stop", return_value=True) as stop,
+            patch("app.services.timer.schedule_expiry_timer") as schedule,
+        ):
+            await internal.handle_server_ready("agent", {
+                "sdr_ip": "169.254.1.1", "sdr_port": 30001,
+            })
+            schedule.assert_not_called()
+            stop.assert_awaited_once_with("agent")
+        await self.assert_cancelled_start()
+        async with self.sessions() as db:
+            instance = await db.get(CloudInstance, "vm")
+            self.assertTrue(instance.is_available)
+            self.assertIsNone(instance.current_reservation_id)
+
+    async def test_ready_for_replaced_cloud_boot_is_ignored(self):
+        await self.prepare_cloud_start()
+
+        async def lookup(*args):
+            async with self.sessions() as db:
+                (await db.get(CloudInstance, "vm")).current_reservation_id = None
+                (await db.get(Reservation, 1)).instance_id = None
+                await db.commit()
+            return "203.0.113.1"
+
+        with (
+            patch.object(internal, "async_session_maker", self.sessions),
+            patch.object(internal, "_fetch_provider_public_ip", side_effect=lookup),
+            patch("app.services.timer.schedule_expiry_timer") as schedule,
+        ):
+            await internal.handle_server_ready("agent", {"sdr_ip": "169.254.1.1", "sdr_port": 30001})
+            schedule.assert_not_called()
+        await self.worker.refresh(self.reservation)
+        self.assertEqual(ReservationStatus.PROVISIONING, self.reservation.status)
+        self.assertIsNone(self.reservation.sdr_ip)
+
+    async def test_cloud_ready_activates_the_current_boot(self):
+        await self.prepare_cloud_start()
+        with (
+            patch.object(internal, "async_session_maker", self.sessions),
+            patch("app.services.timer.schedule_expiry_timer") as schedule,
+        ):
+            await internal.handle_server_ready("agent", {
+                "real_ip": "203.0.113.1", "sdr_ip": "169.254.1.1", "sdr_port": 30001,
+            })
+            schedule.assert_called_once()
+        await self.worker.refresh(self.reservation)
+        self.assertEqual(ReservationStatus.ACTIVE, self.reservation.status)
+        self.assertEqual("169.254.1.1", self.reservation.sdr_ip)
+        self.assertEqual(30002, self.reservation.sdr_tv_port)
 
     async def test_cancel_while_deciding_cloud_fallback(self):
         await self.cancel()

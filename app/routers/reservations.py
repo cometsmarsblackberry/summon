@@ -36,6 +36,7 @@ from app.services.runtime import (
     is_instant_reservation,
     rcon_reservation_runtime,
     restart_reservation_runtime,
+    update_provisioning_reservation,
 )
 from app.i18n import t
 from app.services.failure_messages import public_failure_reason
@@ -707,12 +708,16 @@ async def restart_reservation_endpoint(
         "enable_mge_logs_upload": reservation.enable_mge_logs_upload,
     }):
         raise HTTPException(status_code=503, detail=t("errors.agent_not_connected"))
-    reservation.password = password
-    reservation.rcon_password = rcon_password
-    reservation.tv_password = tv_password
-    reservation.motd_token = motd_token
-    reservation.status = ReservationStatus.PROVISIONING
-    reservation.empty_since = None  # Clear during restart; reset when server is ready
+    # A cancellation can commit while the agent accepts the restart.
+    if not await update_provisioning_reservation(
+        reservation, db, allow_active=True,
+        password=password, rcon_password=rcon_password, tv_password=tv_password,
+        motd_token=motd_token, status=ReservationStatus.PROVISIONING, empty_since=None,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=t("errors.cannot_restart_status", status=reservation.status.value),
+        )
     await db.commit()
 
     return {"message": t("status.restart_initiated")}

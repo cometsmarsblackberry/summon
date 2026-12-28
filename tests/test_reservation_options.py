@@ -4,8 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.models.reservation import ReservationStatus
+from app.database import Base
+from app.models.reservation import Reservation, ReservationStatus
 from app.models.upload_link import UploadLink  # noqa: F401 - registers relationship
 from app.routers.reservations import (
     CreateReservationRequest,
@@ -163,9 +165,14 @@ class ActiveUploadSettingsTests(unittest.IsolatedAsyncioTestCase):
 
 class RestartRotatesMotdLinkTests(unittest.IsolatedAsyncioTestCase):
     def _reservation(self):
-        return SimpleNamespace(
+        now = datetime.now(timezone.utc)
+        return Reservation(
             id=9,
             user_id=3,
+            location="test",
+            starts_at=now,
+            ends_at=now + timedelta(hours=1),
+            logsecret="test",
             reservation_number=9,
             status=ReservationStatus.ACTIVE,
             password="old-password",
@@ -180,22 +187,21 @@ class RestartRotatesMotdLinkTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def _restart(self, reservation, accepted):
-        db = SimpleNamespace(commit=AsyncMock())
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        db = await self.enterAsyncContext(AsyncSession(engine, expire_on_commit=False))
+        db.add(reservation)
+        await db.commit()
         user = SimpleNamespace(id=3, is_admin=False)
-        with (
-            patch(
-                "app.routers.reservations.get_reservation_by_id",
-                new=AsyncMock(return_value=reservation),
-            ),
-            patch(
-                "app.routers.reservations.restart_reservation_runtime",
-                new=AsyncMock(return_value=accepted),
-            ) as restart,
-        ):
-            try:
+        with patch("app.routers.reservations.restart_reservation_runtime", return_value=accepted) as restart:
+            if accepted:
                 await restart_reservation_endpoint(reservation_id=9, user=user, db=db)
-            except HTTPException as exc:
-                self.assertEqual(503, exc.status_code)
+            else:
+                with self.assertRaises(HTTPException) as exc:
+                    await restart_reservation_endpoint(reservation_id=9, user=user, db=db)
+                self.assertEqual(503, exc.exception.status_code)
         return restart.await_args.args[2]
 
     async def test_restart_keeps_the_mge_logs_setting(self):
@@ -208,6 +214,7 @@ class RestartRotatesMotdLinkTests(unittest.IsolatedAsyncioTestCase):
         config = await self._restart(reservation, accepted=True)
 
         self.assertNotEqual("old-motd-token", reservation.motd_token)
+        self.assertEqual(ReservationStatus.PROVISIONING, reservation.status)
         self.assertTrue(config["motd_url"].endswith(f"/motd/{reservation.motd_token}"))
         self.assertEqual(config["password"], reservation.password)
         self.assertNotEqual("old-password", reservation.password)
