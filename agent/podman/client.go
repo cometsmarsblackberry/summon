@@ -535,7 +535,20 @@ type ContainerConfig struct {
 	// RCONGateway is set when the agent's RCON gateway will listen on the
 	// game port over TCP, which the container must then leave free.
 	RCONGateway bool
+	// Resource limits applied to every TF2 container. Zero/empty values fall
+	// back to conservative defaults.
+	MemoryLimit string
+	CPULimit    string
+	PidsLimit   int
+	LogMaxSize  string
 }
+
+const (
+	defaultMemoryLimit = "2g"
+	defaultCPULimit    = "2"
+	defaultPidsLimit   = 512
+	defaultLogMaxSize  = "50m"
+)
 
 var safeStartupMapRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -584,11 +597,32 @@ func BuildRunArgs(cfg ContainerConfig) []string {
 	}
 
 	// Build podman run command
+	memoryLimit := strings.TrimSpace(cfg.MemoryLimit)
+	if memoryLimit == "" {
+		memoryLimit = defaultMemoryLimit
+	}
+	cpuLimit := strings.TrimSpace(cfg.CPULimit)
+	if cpuLimit == "" {
+		cpuLimit = defaultCPULimit
+	}
+	pidsLimit := cfg.PidsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = defaultPidsLimit
+	}
+	logMaxSize := strings.TrimSpace(cfg.LogMaxSize)
+	if logMaxSize == "" {
+		logMaxSize = defaultLogMaxSize
+	}
+
 	args := []string{
 		"run",
 		"-d", // Detached mode
 		"--name", cfg.Name,
 		"--rm", // Auto-remove when stopped
+		"--memory", memoryLimit,
+		"--cpus", cpuLimit,
+		"--pids-limit", fmt.Sprintf("%d", pidsLimit),
+		"--log-opt", fmt.Sprintf("max-size=%s", logMaxSize),
 	}
 	// Instant hosts deliberately publish UDP only. Source RCON listens on the
 	// game server's TCP port, so a TCP mapping would make it public. Preserve
@@ -625,13 +659,21 @@ func BuildRunArgs(cfg ContainerConfig) []string {
 		"-e", fmt.Sprintf("DOWNLOAD_URL=%s", cfg.FastDLURL),
 		"-e", fmt.Sprintf("SM_MAP_DOWNLOAD_BASE=%s", mapDownloadURL),
 		"-e", fmt.Sprintf("SUMMON_START_MAP=%s", startMap),
-		"-e", fmt.Sprintf("DEMOS_TF_APIKEY=%s", cfg.DemosTFAPIKey),
-		"-e", fmt.Sprintf("LOGS_TF_APIKEY=%s", cfg.LogsTFAPIKey),
 		"-e", fmt.Sprintf("MGE_LOGS_ENABLED=%s", mgeLogsEnabledEnv(cfg.MGELogsEnabled)),
-		"-e", fmt.Sprintf("MGE_LOGS_UPLOAD_URL=%s", cfg.MGELogsUploadURL),
-		"-e", fmt.Sprintf("MGE_LOGS_APIKEY=%s", cfg.MGELogsAPIKey),
 		"-e", fmt.Sprintf("MOTD_URL=%s", cfg.MOTDURL),
 	)
+	if cfg.DemosTFAPIKey != "" {
+		args = append(args, "-e", fmt.Sprintf("DEMOS_TF_APIKEY=%s", cfg.DemosTFAPIKey))
+	}
+	if cfg.LogsTFAPIKey != "" {
+		args = append(args, "-e", fmt.Sprintf("LOGS_TF_APIKEY=%s", cfg.LogsTFAPIKey))
+	}
+	if cfg.MGELogsEnabled && cfg.MGELogsUploadURL != "" {
+		args = append(args, "-e", fmt.Sprintf("MGE_LOGS_UPLOAD_URL=%s", cfg.MGELogsUploadURL))
+	}
+	if cfg.MGELogsEnabled && cfg.MGELogsAPIKey != "" {
+		args = append(args, "-e", fmt.Sprintf("MGE_LOGS_APIKEY=%s", cfg.MGELogsAPIKey))
+	}
 	labelKeys := make([]string, 0, len(cfg.Labels))
 	for key := range cfg.Labels {
 		labelKeys = append(labelKeys, key)

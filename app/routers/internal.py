@@ -239,6 +239,8 @@ def clear_player_data(reservation_number: int) -> None:
     """Clear player data when a reservation ends or its server restarts."""
     player_data.pop(reservation_number, None)
     server_liveness.forget(reservation_number)
+    from app.services.mvm_missions import clear_mission_state
+    clear_mission_state(reservation_number)
 
 
 def reassign_agent_instance_id(old_instance_id: str, new_instance_id: str) -> bool:
@@ -2097,6 +2099,16 @@ class PlayerUpdateRequest(BaseModel):
     # change them in game or over RCON. Older plugins leave them out.
     password: str | None = None
     tv_password: str | None = None
+    # Custom MvM mission telemetry (optional; older plugins omit these).
+    mvm_mode: bool | None = None
+    mvm_popfile: str | None = None
+    mvm_wave: int | None = None
+    mvm_max_waves: int | None = None
+    mvm_between_waves: bool | None = None
+    mvm_custom_revision: str | None = None
+    mvm_custom_status: str | None = None
+    mvm_custom_error: str | None = None
+    mvm_ack_seq: int | None = None
 
 
 class PlayerUpdateResponse(BaseModel):
@@ -2105,6 +2117,7 @@ class PlayerUpdateResponse(BaseModel):
     # The league the plugin's Auto config uses, an AUTO_LEAGUES key. Sent so
     # owners can turn Auto on in game when the reservation started without it.
     auto_league: str | None = None
+    mvm_mission: dict | None = None
 
 
 # The time of the last RCON command is worked out from its age in whole
@@ -2295,17 +2308,98 @@ async def update_players(
         stored_league = reservation.auto_config_league
         auto_league = await reservation_auto_config_league(reservation, db)
 
+        # Update custom MvM mission status and reconcile confirmed revision state.
+        from app.models.mvm_mission import MvMMissionRevision
+        from app.services.mvm_missions import (
+            build_plugin_directive,
+            is_valid_revision_id,
+            record_plugin_mvm_status,
+            set_desired_action,
+        )
+
+        mvm_state = record_plugin_mvm_status(
+            reservation_number,
+            reported_map=body.map,
+            mvm_mode=body.mvm_mode,
+            mvm_popfile=body.mvm_popfile,
+            mvm_wave=body.mvm_wave,
+            mvm_max_waves=body.mvm_max_waves,
+            mvm_between_waves=body.mvm_between_waves,
+            mvm_custom_revision=body.mvm_custom_revision,
+            mvm_custom_status=body.mvm_custom_status,
+            mvm_custom_error=body.mvm_custom_error,
+            mvm_ack_seq=body.mvm_ack_seq,
+        )
+        mvm_db_changed = False
+        if mvm_state is not None:
+            reported_rev = mvm_state.mvm_custom_revision
+            reported_map = (body.map or reservation.current_map or "").strip().lower()
+            if (
+                mvm_state.mvm_custom_status == "active"
+                and reported_rev
+                and is_valid_revision_id(reported_rev)
+                and mvm_state.mvm_popfile == f"{reported_map}_summon_{reported_rev}"
+                and (mvm_state.mvm_max_waves or 0) > 0
+            ):
+                rev_row = (await db.execute(
+                    select(MvMMissionRevision).where(
+                        MvMMissionRevision.reservation_id == reservation.id,
+                        MvMMissionRevision.revision_id == reported_rev,
+                    )
+                )).scalar_one_or_none()
+                if rev_row is not None and rev_row.status != "applied":
+                    rev_row.status = "applied"
+                    rev_row.applied_at = now
+                    rev_row.failure_reason = None
+                    mvm_db_changed = True
+            elif mvm_state.mvm_custom_status == "quarantined" and reported_rev:
+                rev_row = (await db.execute(
+                    select(MvMMissionRevision).where(
+                        MvMMissionRevision.reservation_id == reservation.id,
+                        MvMMissionRevision.revision_id == reported_rev,
+                    )
+                )).scalar_one_or_none()
+                if rev_row is not None and rev_row.status != "quarantined":
+                    rev_row.status = "quarantined"
+                    rev_row.failure_reason = (mvm_state.mvm_custom_error or "Mission quarantined")[:256]
+                    mvm_db_changed = True
+                if mvm_state.action != "restore":
+                    set_desired_action(
+                        reservation_number,
+                        action="restore",
+                        map_name=reported_map,
+                        now=0.0,
+                    )
+            elif mvm_state.mvm_custom_status == "stock" and mvm_state.action == "restore":
+                if mvm_state.mvm_ack_seq >= mvm_state.seq:
+                    applied_rows = (await db.execute(
+                        select(MvMMissionRevision).where(
+                            MvMMissionRevision.reservation_id == reservation.id,
+                            MvMMissionRevision.status.in_(("selected", "applied")),
+                        )
+                    )).scalars().all()
+                    for row in applied_rows:
+                        row.status = "restored"
+                        mvm_db_changed = True
+
         # Periodic updates arrive every ten seconds. Avoid an unnecessary
         # transaction commit when none of the persisted state changed.
         if (
             changed
             or server_state_changed
             or passwords_changed
+            or mvm_db_changed
             or auto_league != stored_league
         ):
             await db.commit()
 
-    return PlayerUpdateResponse(success=True, auto_league=auto_league)
+        mvm_directive = build_plugin_directive(reservation_number)
+
+    return PlayerUpdateResponse(
+        success=True,
+        auto_league=auto_league,
+        mvm_mission=mvm_directive,
+    )
 
 
 class MapCatalogResponse(BaseModel):
@@ -2336,3 +2430,80 @@ async def get_map_catalog(
     return MapCatalogResponse(
         maps=[m["name"] for m in maps if is_valid_map_name(m["name"])]
     )
+
+
+async def _validate_strict_reservation_api_key(reservation_number: int, api_key: str) -> bool:
+    """Validate strictly against the reservation's own key (no global fallback)."""
+    if not api_key:
+        return False
+    async with async_session_maker() as db:
+        row = (await db.execute(
+            select(Reservation.plugin_api_key).where(
+                Reservation.reservation_number == reservation_number
+            )
+        )).first()
+        if not row or not row[0]:
+            return False
+        return hmac.compare_digest(api_key, row[0])
+
+
+@router.get("/reservations/{reservation_number}/mvm-mission/{revision_id}")
+async def fetch_custom_mvm_mission(
+    reservation_number: int,
+    revision_id: str,
+    x_api_key: str = Header(..., alias="X-API-Key"),
+):
+    """Stream canonical custom .pop bytes exclusively to its owning reservation server."""
+    from fastapi.responses import Response
+    from app.models.mvm_mission import MvMMissionRevision
+    from app.services.mvm_missions import (
+        get_mission_state,
+        is_valid_revision_id,
+        read_revision_bytes,
+    )
+
+    if not await _validate_strict_reservation_api_key(reservation_number, x_api_key):
+        raise HTTPException(status_code=403, detail="Invalid API key")
+
+    if not is_valid_revision_id(revision_id):
+        raise HTTPException(status_code=400, detail="Invalid revision ID")
+
+    state = get_mission_state(reservation_number)
+    if state is None or state.action not in ("load", "replace") or state.revision_id != revision_id:
+        raise HTTPException(status_code=404, detail="Revision is not currently selected")
+
+    async with async_session_maker() as db:
+        reservation = (await db.execute(
+            select(Reservation).where(Reservation.reservation_number == reservation_number)
+        )).scalar_one_or_none()
+        if reservation is None or reservation.status != ReservationStatus.ACTIVE:
+            raise HTTPException(status_code=404, detail="Active reservation not found")
+
+        rev = (await db.execute(
+            select(MvMMissionRevision).where(
+                MvMMissionRevision.reservation_id == reservation.id,
+                MvMMissionRevision.revision_id == revision_id,
+            )
+        )).scalar_one_or_none()
+        if rev is None or rev.status == "quarantined":
+            raise HTTPException(status_code=404, detail="Mission revision unavailable")
+
+        real_map = (state.reported_map or reservation.current_map or "").strip().lower()
+        if rev.map_name != real_map:
+            raise HTTPException(status_code=409, detail="Mission map does not match server map")
+
+        canonical_bytes = read_revision_bytes(reservation.id, revision_id)
+        if canonical_bytes is None:
+            raise HTTPException(status_code=404, detail="Mission bytes unavailable")
+
+        return Response(
+            content=canonical_bytes,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+                "X-Summon-Mission-SHA256": rev.sha256,
+                "X-Summon-Mission-Size": str(rev.size_bytes),
+                "X-Summon-Mission-Map": rev.map_name,
+            },
+        )

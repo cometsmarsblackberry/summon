@@ -166,6 +166,7 @@ _ALLOWED_TABLES = frozenset({
     "steam_trust_snapshots", "upload_links", "location_providers",
     "trivia_facts",
     "instant_hosts", "instant_slots", "instant_assignments",
+    "mvm_mission_revisions",
 })
 
 

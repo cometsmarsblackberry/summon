@@ -846,6 +846,9 @@ async def end_reservation_runtime(
     at_expiry: bool = False,
 ) -> bool:
     """Stop/release the selected runtime without crossing adapter boundaries."""
+    from app.services.mvm_missions import cleanup_reservation_mvm_missions
+    cleanup_reservation_mvm_missions(reservation.id, reservation.reservation_number)
+
     if is_instant_reservation(reservation):
         assignment = await get_open_assignment(reservation.id, db)
         if assignment is None:

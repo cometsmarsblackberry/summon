@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     s3_bucket: str = ""
     s3_region: str = ""
 
+    # Custom MvM missions
+    mvm_missions_dir: str = ""
+    mvm_custom_missions_allow_instant: bool = False
+
     # Logging
     log_dir: str = "/data/logs"
     log_level: str = "INFO"

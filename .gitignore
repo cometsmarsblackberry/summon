@@ -19,7 +19,7 @@ ENV/
 *.swo
 
 # Database
-data/
+/data/
 *.db
 *.sqlite
 

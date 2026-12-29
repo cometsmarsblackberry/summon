@@ -1,0 +1,292 @@
+"""Private storage, rate limiting, and desired-state tracking for custom MvM missions."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import secrets
+import shutil
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app.config import get_settings
+
+
+logger = logging.getLogger(__name__)
+
+REVISION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+ACTION_COOLDOWN_SECONDS = 10.0
+
+
+@dataclass
+class DesiredMissionState:
+    seq: int = 0
+    action: str | None = None  # "load" | "replace" | "restore" | None
+    revision_id: str | None = None
+    map_name: str | None = None
+    sha256: str | None = None
+    size_bytes: int = 0
+    last_action_at: float = 0.0
+    # Live server-reported MvM telemetry from plugin heartbeats
+    mvm_mode: bool | None = None
+    mvm_popfile: str | None = None
+    mvm_wave: int | None = None
+    mvm_max_waves: int | None = None
+    mvm_between_waves: bool | None = None
+    mvm_custom_revision: str | None = None
+    mvm_custom_status: str | None = None  # stock | selected | active | failed | quarantined
+    mvm_custom_error: str | None = None
+    mvm_ack_seq: int = 0
+    reported_map: str | None = None
+    updated_at: str | None = None
+
+
+_states: dict[int, DesiredMissionState] = {}
+
+
+def get_mvm_missions_root() -> Path:
+    """Return private storage root for canonical custom .pop revisions."""
+    settings = get_settings()
+    if settings.mvm_missions_dir:
+        root = Path(settings.mvm_missions_dir)
+    elif settings.database_url.startswith("sqlite"):
+        db_path = settings.database_url.split("///")[-1]
+        root = Path(db_path).parent / "mvm_missions"
+    else:
+        root = Path("/data/mvm_missions")
+    return root.resolve()
+
+
+def generate_revision_id() -> str:
+    return secrets.token_hex(8)
+
+
+def is_valid_revision_id(value: str | None) -> bool:
+    return bool(value and REVISION_ID_RE.fullmatch(value))
+
+
+def sanitize_display_label(filename: str | None) -> str:
+    """Produce a safe display-only label from an uploaded filename.
+
+    Never used in filesystem paths or console commands.
+    """
+    base = Path((filename or "mission.pop").replace("\\", "/")).name
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", base).strip(" ._")
+    if not cleaned:
+        cleaned = "mission.pop"
+    return cleaned[:100]
+
+
+def _reservation_dir(reservation_id: int) -> Path:
+    root = get_mvm_missions_root()
+    target = (root / str(int(reservation_id))).resolve()
+    if target.parent != root:
+        raise ValueError("Invalid reservation storage path")
+    return target
+
+
+def _revision_path(reservation_id: int, revision_id: str) -> Path:
+    if not is_valid_revision_id(revision_id):
+        raise ValueError("Invalid revision ID")
+    res_dir = _reservation_dir(reservation_id)
+    path = (res_dir / f"{revision_id}.pop").resolve()
+    if path.parent != res_dir:
+        raise ValueError("Invalid revision storage path")
+    return path
+
+
+def store_revision_bytes(reservation_id: int, revision_id: str, data: bytes) -> Path:
+    """Atomically store canonical .pop bytes privately with mode 0600."""
+    res_dir = _reservation_dir(reservation_id)
+    res_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(res_dir, 0o700)
+    except OSError:
+        pass
+    dest = _revision_path(reservation_id, revision_id)
+    tmp = res_dir / f".{revision_id}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, dest)
+    return dest
+
+
+def read_revision_bytes(reservation_id: int, revision_id: str) -> bytes | None:
+    """Read stored canonical bytes for a revision, or None if missing."""
+    try:
+        path = _revision_path(reservation_id, revision_id)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def delete_revision_bytes(reservation_id: int, revision_id: str) -> None:
+    try:
+        path = _revision_path(reservation_id, revision_id)
+    except ValueError:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning(
+            "Failed to delete MvM revision file reservation=%s revision=%s",
+            reservation_id,
+            revision_id,
+        )
+
+
+def cleanup_reservation_mvm_missions(
+    reservation_id: int, reservation_number: int | None = None
+) -> None:
+    """Delete all stored custom MvM files and clear in-memory state for a reservation."""
+    if reservation_number is not None:
+        _states.pop(reservation_number, None)
+    try:
+        res_dir = _reservation_dir(reservation_id)
+    except ValueError:
+        return
+    if res_dir.exists():
+        try:
+            shutil.rmtree(res_dir)
+        except OSError:
+            logger.warning(
+                "Failed to remove MvM mission directory for reservation=%s",
+                reservation_id,
+                exc_info=True,
+            )
+
+
+def get_mission_state(reservation_number: int) -> DesiredMissionState | None:
+    return _states.get(reservation_number)
+
+
+def clear_mission_state(reservation_number: int) -> None:
+    _states.pop(reservation_number, None)
+
+
+def get_or_create_state(reservation_number: int) -> DesiredMissionState:
+    state = _states.get(reservation_number)
+    if state is None:
+        state = DesiredMissionState()
+        _states[reservation_number] = state
+    return state
+
+
+def cooldown_remaining(reservation_number: int, now: float | None = None) -> float:
+    state = _states.get(reservation_number)
+    if state is None or state.last_action_at <= 0.0:
+        return 0.0
+    ts = time.monotonic() if now is None else now
+    rem = ACTION_COOLDOWN_SECONDS - (ts - state.last_action_at)
+    return max(0.0, rem)
+
+
+def set_desired_action(
+    reservation_number: int,
+    *,
+    action: str,
+    map_name: str,
+    revision_id: str | None = None,
+    sha256: str | None = None,
+    size_bytes: int = 0,
+    now: float | None = None,
+) -> DesiredMissionState:
+    state = get_or_create_state(reservation_number)
+    state.seq += 1
+    state.action = action
+    state.map_name = map_name
+    state.revision_id = revision_id if action in ("load", "replace") else None
+    state.sha256 = sha256 if action in ("load", "replace") else None
+    state.size_bytes = size_bytes if action in ("load", "replace") else 0
+    state.last_action_at = time.monotonic() if now is None else now
+    return state
+
+
+def build_plugin_directive(reservation_number: int) -> dict | None:
+    state = _states.get(reservation_number)
+    if state is None or not state.action or state.seq <= 0:
+        return None
+    if state.seq <= state.mvm_ack_seq and state.action == "restore":
+        return None
+    return {
+        "seq": state.seq,
+        "action": state.action,
+        "revision_id": state.revision_id or "",
+        "map": state.map_name or "",
+        "sha256": state.sha256 or "",
+        "size_bytes": state.size_bytes,
+    }
+
+
+def record_plugin_mvm_status(
+    reservation_number: int,
+    *,
+    reported_map: str | None,
+    mvm_mode: bool | None,
+    mvm_popfile: str | None,
+    mvm_wave: int | None,
+    mvm_max_waves: int | None,
+    mvm_between_waves: bool | None,
+    mvm_custom_revision: str | None,
+    mvm_custom_status: str | None,
+    mvm_custom_error: str | None,
+    mvm_ack_seq: int | None,
+) -> DesiredMissionState | None:
+    has_any = any(
+        val is not None
+        for val in (
+            mvm_mode,
+            mvm_popfile,
+            mvm_wave,
+            mvm_max_waves,
+            mvm_between_waves,
+            mvm_custom_revision,
+            mvm_custom_status,
+            mvm_custom_error,
+            mvm_ack_seq,
+        )
+    )
+    if not has_any and reservation_number not in _states:
+        return None
+
+    state = get_or_create_state(reservation_number)
+    if reported_map:
+        state.reported_map = reported_map[:64]
+    if mvm_mode is not None:
+        state.mvm_mode = bool(mvm_mode)
+    if mvm_popfile is not None:
+        state.mvm_popfile = mvm_popfile[:128]
+    if mvm_wave is not None:
+        state.mvm_wave = int(mvm_wave)
+    if mvm_max_waves is not None:
+        state.mvm_max_waves = int(mvm_max_waves)
+    if mvm_between_waves is not None:
+        state.mvm_between_waves = bool(mvm_between_waves)
+    if mvm_custom_revision is not None:
+        rev = mvm_custom_revision.strip()
+        state.mvm_custom_revision = rev if is_valid_revision_id(rev) else None
+    if mvm_custom_status is not None:
+        st = mvm_custom_status.strip().lower()
+        if st in ("stock", "selected", "active", "failed", "quarantined"):
+            state.mvm_custom_status = st
+    if mvm_custom_error is not None:
+        state.mvm_custom_error = mvm_custom_error[:256] or None
+    if mvm_ack_seq is not None and mvm_ack_seq >= 0:
+        state.mvm_ack_seq = max(state.mvm_ack_seq, int(mvm_ack_seq))
+    state.updated_at = datetime.now(timezone.utc).isoformat()
+    return state

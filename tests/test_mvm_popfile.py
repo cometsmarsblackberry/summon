@@ -1,0 +1,411 @@
+import os
+import re
+import struct
+import unittest
+from pathlib import Path
+
+from app.services.mvm_popfile import (
+    MAX_UPLOAD_BYTES,
+    approved_mvm_maps,
+    validate_popfile,
+)
+
+
+MINIMAL_DECOY_POP = """#base robot_standard.pop
+#base robot_giant.pop
+
+WaveSchedule
+{
+    StartingCurrency 1234
+    RespawnWaveTime 6
+    CanBotsAttackWhileInSpawnRoom no
+
+    Mission
+    {
+        Objective DestroySentries
+        InitialCooldown 20
+        Where spawnbot
+        BeginAtWave 1
+        RunForThisManyWaves 2
+        CooldownTime 30
+        DesiredCount 1
+        TFBot
+        {
+            Template T_TFBot_SentryBuster
+        }
+    }
+
+    Wave
+    {
+        StartWaveOutput
+        {
+            Target wave_start_relay
+            Action Trigger
+        }
+        DoneOutput
+        {
+            Target wave_finished_relay
+            Action Trigger
+        }
+        WaveSpawn
+        {
+            Name "w1_scouts"
+            Where spawnbot
+            TotalCount 8
+            MaxActive 4
+            SpawnCount 2
+            WaitBeforeStarting 0
+            WaitBetweenSpawns 2
+            TotalCurrency 200
+            TFBot
+            {
+                Class Scout
+                Skill Easy
+                Item "TF_WEAPON_SCATTERGUN"
+                ItemAttributes
+                {
+                    ItemName "TF_WEAPON_SCATTERGUN"
+                    "fire rate bonus" 0.8
+                }
+            }
+        }
+    }
+}
+"""
+
+
+class MvMPopfileValidatorTests(unittest.TestCase):
+    def test_approved_maps_include_all_seven_official_maps(self):
+        self.assertEqual(
+            set(approved_mvm_maps()),
+            {
+                "mvm_bigrock",
+                "mvm_coaltown",
+                "mvm_decoy",
+                "mvm_ghost_town",
+                "mvm_mannhattan",
+                "mvm_mannworks",
+                "mvm_rottenburg",
+            },
+        )
+
+    def test_valid_minimal_popfile_canonicalizes_and_round_trips(self):
+        res = validate_popfile(MINIMAL_DECOY_POP.encode("utf-8"), "mvm_decoy")
+        self.assertTrue(res.ok, res.errors)
+        self.assertIsNotNone(res.summary)
+        self.assertEqual(res.summary.starting_currency, 1234)
+        self.assertEqual(res.summary.wave_count, 1)
+        self.assertEqual(res.summary.wavespawn_count, 1)
+        self.assertEqual(res.summary.total_currency, 1434)
+
+        res2 = validate_popfile(res.canonical_bytes, "mvm_decoy")
+        self.assertTrue(res2.ok, res2.errors)
+        self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
+
+    def test_rejects_binary_nul_invalid_utf8_and_bidi_chars(self):
+        for name, raw, expected_code in [
+            ("empty", b"", "empty_file"),
+            ("oversized", b" " * (MAX_UPLOAD_BYTES + 1), "file_too_large"),
+            ("zip_magic", b"PK\x03\x04dummy", "binary_file"),
+            ("bsp_magic", b"VBSPdummy", "binary_file"),
+            ("nul_byte", b"WaveSchedule\n{\n\x00}\n", "nul_byte"),
+            ("bad_utf8", b"WaveSchedule { \xff }", "invalid_utf8"),
+            ("bidi_rtl", "WaveSchedule { // \u202e\n}".encode("utf-8"), "invisible_character"),
+            ("ctrl_bell", b"WaveSchedule { // \x07\n}", "control_character"),
+        ]:
+            with self.subTest(case=name):
+                res = validate_popfile(raw, "mvm_decoy")
+                self.assertFalse(res.ok)
+                self.assertEqual(res.errors[0].code, expected_code)
+
+    def test_rejects_include_and_bad_base_directives_with_line_numbers(self):
+        cases = [
+            ('#include "evil.pop"\nWaveSchedule {}', 1, "include_forbidden"),
+            ('\n#base "../secret.pop"\nWaveSchedule {}', 2, "invalid_base_path"),
+            ('\n\n#base "custom_bots.pop"\nWaveSchedule {}', 3, "base_not_allowed"),
+            ('#base robot_standard.pop\n#base robot_standard.pop\nWaveSchedule {}', 2, "duplicate_base"),
+            ('WaveSchedule\n{\n#base robot_standard.pop\n}', 3, "base_position"),
+        ]
+        for text, expected_line, expected_code in cases:
+            with self.subTest(code=expected_code):
+                res = validate_popfile(text.encode("utf-8"), "mvm_decoy")
+                self.assertFalse(res.ok)
+                self.assertEqual(res.errors[0].code, expected_code)
+                self.assertEqual(res.errors[0].line, expected_line)
+
+    def test_rejects_conditionals_escapes_extra_roots_and_duplicate_keys(self):
+        res = validate_popfile(b"WaveSchedule\n{\n\tStartingCurrency [$SIGSEGV] 500\n}", "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.errors[0].code, "conditional_forbidden")
+        self.assertEqual(res.errors[0].line, 3)
+
+        res = validate_popfile(b'WaveSchedule\n{\n\tStartingCurrency "1\\"2"\n}', "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.errors[0].code, "escape_forbidden")
+        self.assertEqual(res.errors[0].line, 3)
+
+        res = validate_popfile(b"WaveSchedule {}\nExtraRoot {}", "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.errors[0].code, "extra_root")
+        self.assertEqual(res.errors[0].line, 2)
+
+        dup = MINIMAL_DECOY_POP.replace(
+            "StartingCurrency 1234",
+            "StartingCurrency 1234\n    StartingCurrency 9999",
+        )
+        res = validate_popfile(dup.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "duplicate_key" and e.line == 7 for e in res.errors), res.errors)
+
+    def test_rejects_dangerous_outputs_wildcards_params_delays_and_scripts(self):
+        cases = [
+            (
+                'Target "wave_start_relay"\nAction Trigger',
+                'Target "point_servercommand"\nAction Command\nParam "sv_cheats 1"',
+                "output_param_or_delay_forbidden",
+            ),
+            (
+                'Target wave_start_relay\n            Action Trigger',
+                'Target wave_start_relay\n            Action Trigger\n            Delay 5',
+                "output_param_or_delay_forbidden",
+            ),
+            (
+                'Target wave_start_relay\n            Action Trigger',
+                'Target "*"\n            Action Kill',
+                "output_wildcard_forbidden",
+            ),
+            (
+                'Target wave_start_relay\n            Action Trigger',
+                'Target wave_start_relay\n            Action RunScriptCode',
+                "output_action_forbidden",
+            ),
+            (
+                'Target wave_start_relay\n            Action Trigger',
+                'Target boss_deploy_relay\n            Action Trigger',
+                "output_not_allowed",
+            ),
+        ]
+        for old, new, code in cases:
+            text = MINIMAL_DECOY_POP.replace(old, new) if old in MINIMAL_DECOY_POP else MINIMAL_DECOY_POP.replace(
+                "Target wave_start_relay\n            Action Trigger", new
+            )
+            res = validate_popfile(text.encode("utf-8"), "mvm_decoy")
+            self.assertFalse(res.ok, f"Expected failure for {code}")
+            self.assertTrue(any(e.code == code for e in res.errors), res.errors)
+
+    def test_rejects_template_cycle_and_unresolved_template(self):
+        cycle = """WaveSchedule
+{
+    Templates
+    {
+        T_A { Template T_B }
+        T_B { Template T_A }
+    }
+    Wave
+    {
+        WaveSpawn
+        {
+            Where spawnbot
+            TotalCount 1
+            SpawnCount 1
+            TFBot { Template T_A }
+        }
+    }
+}
+"""
+        res = validate_popfile(cycle.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "template_cycle" for e in res.errors), res.errors)
+
+        unresolved = MINIMAL_DECOY_POP.replace("T_TFBot_SentryBuster", "T_DoesNotExist")
+        res = validate_popfile(unresolved.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "unresolved_template" for e in res.errors), res.errors)
+
+    def test_rejects_non_finite_numbers_and_bad_bounds(self):
+        for bad_val, expected_code in [
+            ("NaN", "non_finite_number"),
+            ("Inf", "non_finite_number"),
+            ("-Infinity", "non_finite_number"),
+            ("0x10", "invalid_number"),
+            ("1_0", "invalid_number"),
+            ("999", "out_of_range"),
+        ]:
+            text = MINIMAL_DECOY_POP.replace("WaitBetweenSpawns 2", f"WaitBetweenSpawns {bad_val}")
+            res = validate_popfile(text.encode("utf-8"), "mvm_decoy")
+            self.assertFalse(res.ok, bad_val)
+            self.assertTrue(any(e.code == expected_code for e in res.errors), (bad_val, res.errors))
+
+    def test_rejects_wavespawn_dependency_cycle_and_endless_wave(self):
+        cycle_wave = """WaveSchedule
+{
+    Wave
+    {
+        WaveSpawn
+        {
+            Name "a"
+            WaitForAllDead "b"
+            Where spawnbot
+            TotalCount 1
+            SpawnCount 1
+            TFBot { Class Scout Skill Easy }
+        }
+        WaveSpawn
+        {
+            Name "b"
+            WaitForAllDead "a"
+            Where spawnbot
+            TotalCount 1
+            SpawnCount 1
+            TFBot { Class Scout Skill Easy }
+        }
+    }
+}
+"""
+        res = validate_popfile(cycle_wave.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "wavespawn_cycle" and e.wave == 1 for e in res.errors), res.errors)
+
+        endless = """WaveSchedule
+{
+    Wave
+    {
+        WaveSpawn
+        {
+            Where spawnbot
+            TotalCount 10
+            MaxActive 2
+            SpawnCount 1
+            WaitBetweenSpawns 5
+            Support 1
+            TFBot { Class Scout Skill Easy }
+        }
+    }
+}
+"""
+        res = validate_popfile(endless.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "endless_wave" and e.wave == 1 for e in res.errors), res.errors)
+
+    def test_rejects_forbidden_sigsegv_and_lua_blocks(self):
+        for key in ("PointTemplates", "LuaScript", "PeriodicSpawn", "RandomPlacement", "ExtraSpawnPoint"):
+            text = MINIMAL_DECOY_POP.replace(
+                "CanBotsAttackWhileInSpawnRoom no",
+                f"CanBotsAttackWhileInSpawnRoom no\n    {key} {{ }}",
+            )
+            res = validate_popfile(text.encode("utf-8"), "mvm_decoy")
+            self.assertFalse(res.ok, key)
+            self.assertTrue(any(e.code == "forbidden_feature" for e in res.errors), (key, res.errors))
+
+    def test_rejects_tank_on_mannhattan_and_excess_live_tanks(self):
+        tank_pop = """WaveSchedule
+{
+    Wave
+    {
+        WaveSpawn
+        {
+            TotalCount 1
+            SpawnCount 1
+            Tank
+            {
+                Health 10000
+                Speed 75
+                StartingPathTrackNode boss_path_a1
+            }
+        }
+    }
+}
+"""
+        res = validate_popfile(tank_pop.encode("utf-8"), "mvm_decoy")
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(res.summary.tank_count, 1)
+
+        res_mh = validate_popfile(tank_pop.encode("utf-8"), "mvm_mannhattan")
+        self.assertFalse(res_mh.ok)
+        self.assertTrue(any(e.code == "tank_not_supported_on_map" for e in res_mh.errors), res_mh.errors)
+
+        too_many_live = tank_pop.replace("TotalCount 1\n            SpawnCount 1", "TotalCount 5\n            SpawnCount 5")
+        res_live = validate_popfile(too_many_live.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res_live.ok)
+        self.assertTrue(any(e.code == "tank_spawn_count_exceeded" for e in res_live.errors), res_live.errors)
+
+    def test_rejects_unknown_item_and_attribute_and_bad_spawn(self):
+        bad_spawn = MINIMAL_DECOY_POP.replace("Where spawnbot", "Where spawnbot_fake_99", 1)
+        res = validate_popfile(bad_spawn.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "invalid_spawn" for e in res.errors), res.errors)
+
+        bad_item = MINIMAL_DECOY_POP.replace("TF_WEAPON_SCATTERGUN", "Evil Custom Gun")
+        res = validate_popfile(bad_item.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "unknown_item" for e in res.errors), res.errors)
+
+        bad_attr = MINIMAL_DECOY_POP.replace('"fire rate bonus" 0.8', '"totally_fake_attr" 1')
+        res = validate_popfile(bad_attr.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertTrue(any(e.code == "unknown_attribute" for e in res.errors), res.errors)
+
+    def test_rejects_excessive_nesting_depth(self):
+        deep = "WaveSchedule " + "{ a " * 25 + "1" + " }" * 25
+        res = validate_popfile(deep.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.errors[0].code, "max_depth_exceeded")
+
+    def test_stock_vpk_clean_missions_pass_and_round_trip(self):
+        tf_dir = Path("/home/cometsmarsblackberry/Downloads/tf2-latest/5519848272713358729/tf")
+        vpk_dir = tf_dir / "tf2_misc_dir.vpk"
+        if not vpk_dir.is_file():
+            self.skipTest("Local TF2 VPK not available")
+
+        def read_cstr(f):
+            buf = bytearray()
+            while True:
+                b = f.read(1)
+                if not b or b == b"\x00":
+                    return buf.decode("latin1")
+                buf += b
+
+        entries = {}
+        with vpk_dir.open("rb") as f:
+            sig, ver, tree_size = struct.unpack("<III", f.read(12))
+            header_size = 12 + (16 if ver == 2 else 0)
+            if ver == 2:
+                f.read(16)
+            while True:
+                ext = read_cstr(f)
+                if not ext:
+                    break
+                while True:
+                    path = read_cstr(f)
+                    if not path:
+                        break
+                    while True:
+                        name = read_cstr(f)
+                        if not name:
+                            break
+                        _crc, preload_bytes, arch_idx, offset, length, _term = struct.unpack(
+                            "<IHHIIH", f.read(18)
+                        )
+                        preload = f.read(preload_bytes)
+                        if path == "scripts/population" and name.startswith("mvm_"):
+                            entries[name] = (arch_idx, offset, length, preload, header_size + tree_size)
+
+        checked_pass = 0
+        for name in sorted(entries):
+            arch_idx, offset, length, preload, data_offset = entries[name]
+            src = vpk_dir if arch_idx == 0x7FFF else tf_dir / f"tf2_misc_{arch_idx:03d}.vpk"
+            with src.open("rb") as af:
+                af.seek((data_offset if arch_idx == 0x7FFF else 0) + offset)
+                raw = preload + af.read(length)
+            m = re.match(r"^(mvm_(?:ghost_town|[a-z0-9]+))", name)
+            res = validate_popfile(raw, m.group(1))
+            if res.ok:
+                checked_pass += 1
+                res2 = validate_popfile(res.canonical_bytes, m.group(1))
+                self.assertTrue(res2.ok, f"Round-trip failed for {name}: {res2.errors}")
+                self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
+        self.assertGreaterEqual(checked_pass, 15)
+
+
+if __name__ == "__main__":
+    unittest.main()

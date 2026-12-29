@@ -1663,6 +1663,206 @@
         </div>
         {% endif %}
 
+        {% if is_owner %}
+        <!-- Custom MvM mission uploader (cloud reservations on approved MvM maps) -->
+        <div x-show="status === 'active' && runtimeKind === 'cloud' && /^mvm_/i.test(currentMap || '')" x-cloak
+            class="border-t border-slate-200 pt-5"
+            x-data="{
+                mvmOpen: false,
+                mvmEligible: false,
+                mvmLive: { status: 'stock' },
+                mvmRevisions: [],
+                mvmCooldown: 0,
+                mvmFile: null,
+                mvmUploading: false,
+                mvmActing: false,
+                mvmErrors: [],
+                mvmMessage: '',
+                mvmError: '',
+                mvmPoll: null,
+
+                async fetchMvM() {
+                    try {
+                        const resp = await fetch('/api/reservations/{{ reservation.id }}/mvm-mission');
+                        if (!resp.ok) return;
+                        const data = await resp.json();
+                        this.mvmEligible = Boolean(data.eligible);
+                        this.mvmLive = data.live || { status: 'stock' };
+                        this.mvmRevisions = data.revisions || [];
+                        this.mvmCooldown = Math.ceil(data.cooldown_remaining || 0);
+                    } catch (e) {}
+                },
+
+                startMvMPoll() {
+                    if (this.mvmPoll) return;
+                    this.fetchMvM();
+                    this.mvmPoll = setInterval(() => this.fetchMvM(), 5000);
+                },
+
+                stopMvMPoll() {
+                    if (!this.mvmPoll) return;
+                    clearInterval(this.mvmPoll);
+                    this.mvmPoll = null;
+                },
+
+                onFileChange(event) {
+                    this.mvmFile = event.target.files?.[0] || null;
+                    this.mvmErrors = [];
+                    this.mvmError = '';
+                    this.mvmMessage = '';
+                },
+
+                get latestRevision() {
+                    return this.mvmRevisions.length ? this.mvmRevisions[0] : null;
+                },
+
+                get mvmStatusLabel() {
+                    const labels = {
+                        stock: {{ _('status.mvm_status_stock') | tojson | forceescape }},
+                        selected: {{ _('status.mvm_status_selected') | tojson | forceescape }},
+                        active: {{ _('status.mvm_status_active') | tojson | forceescape }},
+                        failed: {{ _('status.mvm_status_failed') | tojson | forceescape }},
+                        quarantined: {{ _('status.mvm_status_quarantined') | tojson | forceescape }},
+                    };
+                    return labels[this.mvmLive.status] || this.mvmLive.status || labels.stock;
+                },
+
+                async uploadPopfile() {
+                    if (!this.mvmFile || this.mvmUploading) return;
+                    this.mvmUploading = true;
+                    this.mvmErrors = [];
+                    this.mvmError = '';
+                    this.mvmMessage = '';
+                    try {
+                        const form = new FormData();
+                        form.append('file', this.mvmFile);
+                        const resp = await fetch('/api/reservations/{{ reservation.id }}/mvm-mission/upload', {
+                            method: 'POST',
+                            headers: { 'X-Requested-With': 'Summon' },
+                            body: form,
+                        });
+                        const data = await resp.json().catch(() => ({}));
+                        if (resp.ok && data.ok) {
+                            this.mvmMessage = `${data.revision.display_label} (${data.revision.wave_count}w, ${data.revision.size_bytes} B)`;
+                            this.mvmFile = null;
+                            if (this.$refs.mvmFileInput) this.$refs.mvmFileInput.value = '';
+                            await this.fetchMvM();
+                        } else if (resp.status === 422 && Array.isArray(data.errors)) {
+                            this.mvmErrors = data.errors;
+                        } else {
+                            this.mvmError = data.detail || {{ _('status.mvm_upload_failed') | tojson | forceescape }};
+                        }
+                    } catch (e) {
+                        this.mvmError = {{ _('status.mvm_upload_failed') | tojson | forceescape }};
+                    } finally {
+                        this.mvmUploading = false;
+                    }
+                },
+
+                async runMvMAction(action, revisionId) {
+                    if (this.mvmActing || this.mvmCooldown > 0) return;
+                    this.mvmActing = true;
+                    this.mvmError = '';
+                    this.mvmMessage = '';
+                    try {
+                        const opts = {
+                            method: 'POST',
+                            headers: { 'X-Requested-With': 'Summon' },
+                        };
+                        if (action !== 'restore') {
+                            opts.headers['Content-Type'] = 'application/json';
+                            opts.body = JSON.stringify({ revision_id: revisionId });
+                        }
+                        const resp = await fetch(`/api/reservations/{{ reservation.id }}/mvm-mission/${action}`, opts);
+                        const data = await resp.json().catch(() => ({}));
+                        if (!resp.ok) {
+                            this.mvmError = data.detail || {{ _('status.mvm_action_failed') | tojson | forceescape }};
+                        } else {
+                            this.mvmMessage = data.status;
+                            await this.fetchMvM();
+                        }
+                    } catch (e) {
+                        this.mvmError = {{ _('status.mvm_action_failed') | tojson | forceescape }};
+                    } finally {
+                        this.mvmActing = false;
+                    }
+                },
+            }"
+            x-init="$watch('mvmOpen', v => v ? startMvMPoll() : stopMvMPoll())">
+            <button type="button" @click="mvmOpen = !mvmOpen" :aria-expanded="mvmOpen"
+                class="flex w-full items-center justify-between text-left text-sm font-medium text-slate-500 transition-colors hover:text-slate-700">
+                <span>{{ _('status.mvm_title') }}</span>
+                <svg class="h-4 w-4 transition-transform" :class="mvmOpen ? 'rotate-180' : ''"
+                    viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
+                </svg>
+            </button>
+            <div x-show="mvmOpen" x-cloak x-transition class="mt-3 space-y-3">
+                <p class="text-xs text-slate-500">{{ _('status.mvm_hint') }}</p>
+                <div class="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-3 py-2 text-xs">
+                    <span class="font-medium text-slate-700" x-text="mvmStatusLabel"></span>
+                    <span x-show="mvmLive.max_waves > 0" class="text-slate-500"
+                        x-text="{{ _('status.mvm_wave_progress') | tojson | forceescape }}.replace('{wave}', mvmLive.wave || 0).replace('{total}', mvmLive.max_waves || 0)"></span>
+                </div>
+                <p x-show="mvmLive.error" x-cloak class="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" x-text="mvmLive.error"></p>
+                <p x-show="mvmError" x-cloak class="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" x-text="mvmError"></p>
+                <p x-show="mvmMessage" x-cloak class="rounded border border-green-200 bg-green-50 px-3 py-2 text-xs text-green-700" x-text="mvmMessage"></p>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <input type="file" x-ref="mvmFileInput" accept=".pop,text/plain" @change="onFileChange($event)"
+                        class="text-xs text-slate-600 file:mr-2 file:rounded file:border file:border-slate-200 file:bg-white file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-50">
+                    <button type="button" @click="uploadPopfile()" :disabled="!mvmFile || mvmUploading || !mvmEligible"
+                        class="rounded border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-800 transition-colors hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-50">
+                        <span x-show="!mvmUploading">{{ _('status.mvm_upload') }}</span>
+                        <span x-show="mvmUploading" x-cloak>{{ _('status.mvm_uploading') }}</span>
+                    </button>
+                </div>
+
+                <div x-show="mvmErrors.length > 0" x-cloak class="rounded border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                    <p class="mb-1.5 font-semibold">{{ _('status.mvm_validation_errors') }}</p>
+                    <ul class="max-h-48 space-y-1 overflow-y-auto">
+                        <template x-for="(err, idx) in mvmErrors" :key="idx">
+                            <li>
+                                <span class="font-mono font-semibold"
+                                    x-text="{{ _('status.mvm_line_label') | tojson | forceescape }}.replace('{line}', err.line)"></span>
+                                <span x-show="err.wave" class="ml-1 rounded bg-red-100 px-1 font-mono"
+                                    x-text="{{ _('status.mvm_wave_label') | tojson | forceescape }}.replace('{wave}', err.wave)"></span>
+                                <span class="ml-1" x-text="err.message"></span>
+                            </li>
+                        </template>
+                    </ul>
+                </div>
+
+                <div x-show="latestRevision" x-cloak class="space-y-2 rounded border border-slate-200 bg-slate-50 p-3 text-xs">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="truncate font-medium text-slate-800" x-text="latestRevision?.display_label"></span>
+                        <span class="shrink-0 font-mono text-slate-500" x-text="latestRevision?.status"></span>
+                    </div>
+                    <p class="text-slate-500">{{ _('status.mvm_reset_warning') }}</p>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" @click="runMvMAction('load', latestRevision.revision_id)"
+                            :disabled="mvmActing || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
+                            class="rounded border border-brand-200 bg-brand-50 px-2.5 py-1 text-xs font-medium text-brand-800 hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-50">
+                            {{ _('status.mvm_load') }}
+                        </button>
+                        <button type="button" @click="runMvMAction('replace', latestRevision.revision_id)"
+                            :disabled="mvmActing || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
+                            class="rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50">
+                            {{ _('status.mvm_replace') }}
+                        </button>
+                        <button type="button" @click="runMvMAction('restore')"
+                            :disabled="mvmActing || mvmCooldown > 0"
+                            class="rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50">
+                            {{ _('status.mvm_restore') }}
+                        </button>
+                        <span x-show="mvmCooldown > 0" x-cloak class="text-slate-500"
+                            x-text="{{ _('status.mvm_cooldown') | tojson | forceescape }}.replace('{seconds}', mvmCooldown)"></span>
+                    </div>
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
         <!-- Advanced options and upload links -->
         <div x-show="status === 'active' || status === 'ended'" x-cloak
             class="{{ 'mt-6 pt-6 border-t border-slate-200' if is_ended else 'border-t border-slate-200 pt-5' }}"

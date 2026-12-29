@@ -1,0 +1,326 @@
+{
+  "mvm_bigrock": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "boss_spawn_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnKilledOutput",
+        "target": "boss_dead_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay_boss"
+      }
+    ],
+    "bsp_sha256": "11db42959d466425bdc71e92c4cc6a0e1cc87d4458b1c753fbc8eaccd049918a",
+    "default_done_relay": "wave_finished_relay",
+    "default_start_relay": "wave_start_relay",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_giant",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy"
+    ],
+    "stock_popfile": "mvm_bigrock",
+    "tank_paths": [
+      "boss_path_1",
+      "boss_path_a1"
+    ]
+  },
+  "mvm_coaltown": {
+    "allowed_outputs": [
+      {
+        "action": "RoundWin",
+        "event": "DoneOutput",
+        "target": "humans_win"
+      },
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "boss_spawn_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnKilledOutput",
+        "target": "boss_dead_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay"
+      }
+    ],
+    "bsp_sha256": "264a3de1df443520d9118e51c48fe6246142cc336f78a64a414672c133d059c0",
+    "default_done_relay": "wave_finished_relay",
+    "default_start_relay": "wave_start_relay",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_giant",
+      "spawnbot_invasion",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy"
+    ],
+    "stock_popfile": "mvm_coaltown",
+    "tank_paths": [
+      "boss_path_a1"
+    ]
+  },
+  "mvm_decoy": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "boss_spawn_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnKilledOutput",
+        "target": "boss_dead_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay"
+      }
+    ],
+    "bsp_sha256": "c07934467a69bb83cf97f014d5bdf2c479fe287f229b6e1fbb21be3160e7e4d0",
+    "default_done_relay": "wave_finished_relay",
+    "default_start_relay": "wave_start_relay",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_invasion",
+      "spawnbot_left",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy",
+      "spawnbot_right",
+      "spawnbot_single_flag"
+    ],
+    "stock_popfile": "mvm_decoy",
+    "tank_paths": [
+      "boss_path_a1",
+      "boss_path_b1"
+    ]
+  },
+  "mvm_ghost_town": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "boss_spawn_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnKilledOutput",
+        "target": "boss_dead_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay_666"
+      }
+    ],
+    "bsp_sha256": "a074ad8a3a2273f4cd19d95d457f10433914a06bfa4702f8595fb988dceaae4f",
+    "default_done_relay": "wave_finished_relay",
+    "default_start_relay": "wave_start_relay_666",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_giant",
+      "spawnbot_invasion",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy",
+      "spawnbot_scattered"
+    ],
+    "stock_popfile": "mvm_ghost_town",
+    "tank_paths": [
+      "boss_path_1",
+      "boss_path_a1"
+    ]
+  },
+  "mvm_mannhattan": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_reset_spawns"
+      },
+      {
+        "action": "Trigger",
+        "event": "InitWaveOutput",
+        "target": "holograms_3way_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "InitWaveOutput",
+        "target": "holograms_centerpath_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay"
+      }
+    ],
+    "bsp_sha256": "b425ff5838191bde5781e3d7232a3563004607cd54eae4436825883a5813ba88",
+    "default_done_relay": "wave_finished_reset_spawns",
+    "default_start_relay": "wave_start_relay",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_main0",
+      "spawnbot_main0_squad",
+      "spawnbot_main1",
+      "spawnbot_main1_slow",
+      "spawnbot_main2",
+      "spawnbot_main2_giants",
+      "spawnbot_mission_sniper0",
+      "spawnbot_mission_sniper1",
+      "spawnbot_mission_sniper2",
+      "spawnbot_mission_sniper3",
+      "spawnbot_mission_spy",
+      "spawnbot_upper0",
+      "spawnbot_upper1",
+      "spawnbot_upper2"
+    ],
+    "stock_popfile": "mvm_mannhattan",
+    "tank_paths": []
+  },
+  "mvm_mannworks": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "bombpath_wavefinished"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "bombpath_arrows_clear_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "bombpath_arrows_clear_relay_ironman"
+      }
+    ],
+    "bsp_sha256": "456357c9622521b23d213ac55130cb1bbb18a125445758a421c08d80485b476e",
+    "default_done_relay": "bombpath_wavefinished",
+    "default_start_relay": "bombpath_arrows_clear_relay",
+    "spawns": [
+      "spawnbot",
+      "spawnbot_left",
+      "spawnbot_lower",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy",
+      "spawnbot_right"
+    ],
+    "stock_popfile": "mvm_mannworks",
+    "tank_paths": [
+      "boss_path1",
+      "boss_path2_1",
+      "boss_path_1"
+    ]
+  },
+  "mvm_rottenburg": {
+    "allowed_outputs": [
+      {
+        "action": "Trigger",
+        "event": "DoneOutput",
+        "target": "wave_finished_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "boss_spawn_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "FirstSpawnOutput",
+        "target": "w3_engie_hints"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnBombDroppedOutput",
+        "target": "boss_deploy_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "OnKilledOutput",
+        "target": "boss_dead_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
+        "target": "wave_start_relay_classic"
+      }
+    ],
+    "bsp_sha256": "d3b0ad0680f455f28805cb231a4837b95c6620cd953f5b27039549538d660eab",
+    "default_done_relay": "wave_finished_relay",
+    "default_start_relay": "wave_start_relay_classic",
+    "spawns": [
+      "flankers",
+      "spawnbot",
+      "spawnbot_chief",
+      "spawnbot_mission_sentry_buster",
+      "spawnbot_mission_sniper",
+      "spawnbot_mission_spy"
+    ],
+    "stock_popfile": "mvm_rottenburg",
+    "tank_paths": [
+      "tank_path_a_10",
+      "tank_path_b_10"
+    ]
+  }
+}

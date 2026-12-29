@@ -1,0 +1,16 @@
+{
+  "bases": {
+    "robot_gatebot.pop": {
+      "sha256": "ecc30eabf469a72a61cba9b318328b1292d4f4fc5886cfadce7452372f8bc6e7",
+      "size_bytes": 84974
+    },
+    "robot_giant.pop": {
+      "sha256": "75d19ec4d74cc7320421d03faf9144524fc0181a73c574d1cb51d8abffc22e65",
+      "size_bytes": 34456
+    },
+    "robot_standard.pop": {
+      "sha256": "b97c42729a3e12e764645a4dc648736776521bc475b94c7942ae8975fb63e041",
+      "size_bytes": 16247
+    }
+  }
+}

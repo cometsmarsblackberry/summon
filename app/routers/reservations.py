@@ -2,11 +2,14 @@
 
 import asyncio
 import logging
+import math
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, File, HTTPException, BackgroundTasks, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1008,3 +1011,411 @@ async def kick_player(
 
     logger.info(f"Kick sent for {body.steam_id} from reservation #{reservation.reservation_number}")
     return {"message": t("status.kick_sent")}
+
+
+# ============================================================================
+# Custom MvM Missions (owner upload, validate, load, replace, restore)
+# ============================================================================
+
+
+def _require_same_origin_csrf(request: Request) -> None:
+    """Reject cross-site state-changing requests on custom MvM endpoints."""
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch == "cross-site":
+        raise HTTPException(status_code=403, detail="Cross-site request rejected.")
+    if request.headers.get("x-requested-with") != "Summon":
+        raise HTTPException(status_code=403, detail="Missing CSRF confirmation header.")
+    allowed_hosts = {urlsplit(settings.base_url).netloc.lower()}
+    req_host = (request.url.netloc or "").lower()
+    if req_host:
+        allowed_hosts.add(req_host)
+    origin = request.headers.get("origin")
+    if origin:
+        origin_host = urlsplit(origin).netloc.lower()
+        if not origin_host or origin_host not in allowed_hosts:
+            raise HTTPException(status_code=403, detail="Origin mismatch.")
+    else:
+        referer = request.headers.get("referer")
+        if referer:
+            ref_host = urlsplit(referer).netloc.lower()
+            if not ref_host or ref_host not in allowed_hosts:
+                raise HTTPException(status_code=403, detail="Referer mismatch.")
+
+
+def _require_mvm_mission_runtime(reservation: Reservation) -> None:
+    if is_instant_reservation(reservation) and not settings.mvm_custom_missions_allow_instant:
+        raise HTTPException(
+            status_code=400,
+            detail="Custom MvM missions are currently available only on disposable cloud reservations.",
+        )
+
+
+def _effective_mvm_map(reservation: Reservation) -> str:
+    from app.services.mvm_missions import get_mission_state
+    state = get_mission_state(reservation.reservation_number)
+    if state and state.reported_map:
+        return state.reported_map.strip().lower()
+    return (reservation.current_map or reservation.first_map or "").strip().lower()
+
+
+def _revision_to_dict(rev) -> dict:
+    return {
+        "revision_id": rev.revision_id,
+        "map_name": rev.map_name,
+        "display_label": rev.display_label,
+        "sha256": rev.sha256,
+        "size_bytes": rev.size_bytes,
+        "wave_count": rev.wave_count,
+        "wavespawn_count": rev.wavespawn_count,
+        "tank_count": rev.tank_count,
+        "status": rev.status,
+        "failure_reason": rev.failure_reason,
+        "created_at": rev.created_at.isoformat() if rev.created_at else None,
+        "selected_at": rev.selected_at.isoformat() if rev.selected_at else None,
+        "applied_at": rev.applied_at.isoformat() if rev.applied_at else None,
+    }
+
+
+class MvMMissionActionRequest(BaseModel):
+    revision_id: str = Field(..., min_length=16, max_length=16)
+
+
+@router.get("/{reservation_id}/mvm-mission")
+async def get_mvm_mission_status(
+    reservation_id: int,
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return custom MvM mission eligibility, revisions, and live confirmation state."""
+    reservation = _active_command_reservation_or_error(
+        user, await get_reservation_by_id(reservation_id, db)
+    )
+    from app.models.mvm_mission import MvMMissionRevision
+    from app.services.mvm_missions import cooldown_remaining, get_mission_state
+    from app.services.mvm_popfile import approved_mvm_maps, get_map_profile_info, is_approved_mvm_map
+
+    runtime_allowed = (
+        not is_instant_reservation(reservation) or settings.mvm_custom_missions_allow_instant
+    )
+    state = get_mission_state(reservation.reservation_number)
+    real_map = _effective_mvm_map(reservation)
+    map_eligible = is_approved_mvm_map(real_map)
+
+    result = await db.execute(
+        select(MvMMissionRevision)
+        .where(MvMMissionRevision.reservation_id == reservation.id)
+        .order_by(MvMMissionRevision.id.desc())
+        .limit(10)
+    )
+    revisions = list(result.scalars().all())
+
+    live_status = "stock"
+    if state and state.mvm_custom_status:
+        live_status = state.mvm_custom_status
+    elif state and state.action in ("load", "replace"):
+        live_status = "selected"
+
+    return {
+        "eligible": runtime_allowed and map_eligible,
+        "runtime_allowed": runtime_allowed,
+        "map_eligible": map_eligible,
+        "approved_maps": list(approved_mvm_maps()),
+        "current_map": real_map,
+        "map_profile": get_map_profile_info(real_map) if map_eligible else None,
+        "cooldown_remaining": round(cooldown_remaining(reservation.reservation_number), 1),
+        "live": {
+            "status": live_status,
+            "mvm_mode": state.mvm_mode if state else None,
+            "popfile": state.mvm_popfile if state else None,
+            "wave": state.mvm_wave if state else None,
+            "max_waves": state.mvm_max_waves if state else None,
+            "between_waves": state.mvm_between_waves if state else None,
+            "custom_revision": state.mvm_custom_revision if state else None,
+            "desired_revision": state.revision_id if state else None,
+            "desired_action": state.action if state else None,
+            "error": state.mvm_custom_error if state else None,
+            "updated_at": state.updated_at if state else None,
+        },
+        "revisions": [_revision_to_dict(rev) for rev in revisions],
+    }
+
+
+@router.post("/{reservation_id}/mvm-mission/upload")
+async def upload_mvm_mission(
+    reservation_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload, strictly validate, canonicalize, and privately store one .pop revision."""
+    _require_same_origin_csrf(request)
+    reservation = _active_command_reservation_or_error(
+        user, await get_reservation_by_id(reservation_id, db)
+    )
+    _require_mvm_mission_runtime(reservation)
+
+    from app.models.mvm_mission import MvMMissionRevision
+    from app.services.mvm_missions import (
+        generate_revision_id,
+        sanitize_display_label,
+        store_revision_bytes,
+    )
+    from app.services.mvm_popfile import MAX_UPLOAD_BYTES, is_approved_mvm_map, validate_popfile
+
+    real_map = _effective_mvm_map(reservation)
+    if not is_approved_mvm_map(real_map):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Custom MvM missions are not enabled for map '{real_map}'.",
+        )
+
+    filename = (file.filename or "").strip()
+    if not filename.lower().endswith(".pop"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "ok": False,
+                "errors": [
+                    {
+                        "line": 1,
+                        "wave": None,
+                        "field": "file",
+                        "code": "invalid_extension",
+                        "message": "Only .pop mission files are accepted.",
+                    }
+                ],
+            },
+        )
+
+    # Read incrementally with hard byte cap before decoding or parsing.
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Popfile exceeds the {MAX_UPLOAD_BYTES} byte upload limit.",
+            )
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
+
+    validation = validate_popfile(raw_bytes, real_map)
+    if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "ok": False,
+                "errors": [err.to_dict() for err in validation.errors],
+            },
+        )
+
+    revision_id = generate_revision_id()
+    display_label = sanitize_display_label(filename)
+    store_revision_bytes(reservation.id, revision_id, validation.canonical_bytes)
+
+    rev = MvMMissionRevision(
+        reservation_id=reservation.id,
+        revision_id=revision_id,
+        map_name=real_map,
+        display_label=display_label,
+        sha256=validation.summary.sha256,
+        size_bytes=validation.summary.size_bytes,
+        wave_count=validation.summary.wave_count,
+        wavespawn_count=validation.summary.wavespawn_count,
+        tank_count=validation.summary.tank_count,
+        status="uploaded",
+    )
+    db.add(rev)
+    await db.commit()
+    await db.refresh(rev)
+
+    logger.info(
+        "Uploaded validated MvM mission reservation=%s actor=%s map=%s revision=%s bytes=%s waves=%s",
+        reservation.reservation_number,
+        user.steam_id,
+        real_map,
+        revision_id,
+        rev.size_bytes,
+        rev.wave_count,
+    )
+    return {
+        "ok": True,
+        "revision": _revision_to_dict(rev),
+        "summary": validation.summary.to_dict(),
+    }
+
+
+async def _apply_mvm_mission_action(
+    reservation_id: int,
+    request: Request,
+    body: MvMMissionActionRequest,
+    *,
+    action: str,
+    user: User,
+    db: AsyncSession,
+) -> dict:
+    _require_same_origin_csrf(request)
+    reservation = _active_command_reservation_or_error(
+        user, await get_reservation_by_id(reservation_id, db)
+    )
+    _require_mvm_mission_runtime(reservation)
+
+    from app.models.mvm_mission import MvMMissionRevision
+    from app.services.mvm_missions import (
+        cooldown_remaining,
+        is_valid_revision_id,
+        read_revision_bytes,
+        set_desired_action,
+    )
+
+    rem = cooldown_remaining(reservation.reservation_number)
+    if rem > 0.0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Please wait {math.ceil(rem)}s before changing missions again.",
+            headers={"Retry-After": str(math.ceil(rem))},
+        )
+
+    if not is_valid_revision_id(body.revision_id):
+        raise HTTPException(status_code=400, detail="Invalid revision ID.")
+
+    result = await db.execute(
+        select(MvMMissionRevision).where(
+            MvMMissionRevision.reservation_id == reservation.id,
+            MvMMissionRevision.revision_id == body.revision_id,
+        )
+    )
+    rev = result.scalar_one_or_none()
+    if rev is None:
+        raise HTTPException(status_code=404, detail="Mission revision not found.")
+    if rev.status == "quarantined":
+        raise HTTPException(
+            status_code=409,
+            detail="This revision was quarantined after a failed load or runtime violation.",
+        )
+
+    real_map = _effective_mvm_map(reservation)
+    if rev.map_name != real_map:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Revision was validated for {rev.map_name}, but the server is on {real_map}.",
+        )
+
+    if read_revision_bytes(reservation.id, rev.revision_id) is None:
+        raise HTTPException(status_code=404, detail="Stored mission file is unavailable.")
+
+    state = set_desired_action(
+        reservation.reservation_number,
+        action=action,
+        map_name=real_map,
+        revision_id=rev.revision_id,
+        sha256=rev.sha256,
+        size_bytes=rev.size_bytes,
+    )
+    state.mvm_custom_status = "selected"
+    state.mvm_custom_error = None
+    rev.status = "selected"
+    rev.selected_at = datetime.now(timezone.utc)
+    rev.failure_reason = None
+    await db.commit()
+
+    await rcon_reservation_runtime(reservation, db, "sm_summon_mvm_sync")
+    logger.info(
+        "MvM mission %s requested reservation=%s actor=%s map=%s revision=%s seq=%s",
+        action,
+        reservation.reservation_number,
+        user.steam_id,
+        real_map,
+        rev.revision_id,
+        state.seq,
+    )
+    return {
+        "ok": True,
+        "status": "selected",
+        "action": action,
+        "revision": _revision_to_dict(rev),
+        "seq": state.seq,
+    }
+
+
+@router.post("/{reservation_id}/mvm-mission/load")
+async def load_mvm_mission(
+    reservation_id: int,
+    request: Request,
+    body: MvMMissionActionRequest,
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Select a validated custom MvM mission to load between waves."""
+    return await _apply_mvm_mission_action(
+        reservation_id, request, body, action="load", user=user, db=db
+    )
+
+
+@router.post("/{reservation_id}/mvm-mission/replace")
+async def replace_mvm_mission(
+    reservation_id: int,
+    request: Request,
+    body: MvMMissionActionRequest,
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Replace the running mission with a validated revision and restart waves."""
+    return await _apply_mvm_mission_action(
+        reservation_id, request, body, action="replace", user=user, db=db
+    )
+
+
+@router.post("/{reservation_id}/mvm-mission/restore")
+async def restore_stock_mvm_mission(
+    reservation_id: int,
+    request: Request,
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Restore the current MvM map's stock mission and delete staged custom files."""
+    _require_same_origin_csrf(request)
+    reservation = _active_command_reservation_or_error(
+        user, await get_reservation_by_id(reservation_id, db)
+    )
+    _require_mvm_mission_runtime(reservation)
+
+    from app.services.mvm_missions import cooldown_remaining, set_desired_action
+
+    rem = cooldown_remaining(reservation.reservation_number)
+    if rem > 0.0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Please wait {math.ceil(rem)}s before changing missions again.",
+            headers={"Retry-After": str(math.ceil(rem))},
+        )
+
+    real_map = _effective_mvm_map(reservation)
+    state = set_desired_action(
+        reservation.reservation_number,
+        action="restore",
+        map_name=real_map,
+    )
+    state.mvm_custom_status = "stock"
+    state.mvm_custom_error = None
+
+    await rcon_reservation_runtime(reservation, db, "sm_summon_mvm_sync")
+    logger.info(
+        "MvM stock restore requested reservation=%s actor=%s map=%s seq=%s",
+        reservation.reservation_number,
+        user.steam_id,
+        real_map,
+        state.seq,
+    )
+    return {
+        "ok": True,
+        "status": "restoring",
+        "action": "restore",
+        "map_name": real_map,
+        "seq": state.seq,
+    }

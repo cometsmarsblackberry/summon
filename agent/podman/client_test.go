@@ -155,6 +155,60 @@ func TestBuildRunArgsLeavesUDPFragmentationToHostOnInstantHosts(t *testing.T) {
 	}
 }
 
+func TestBuildRunArgsAppliesResourceLimitsAndOmitsEmptyCredentials(t *testing.T) {
+	args := BuildRunArgs(ContainerConfig{
+		Name:           "mvm-test",
+		Image:          "tf2:test",
+		MGELogsEnabled: false,
+	})
+	imageIndex := slices.Index(args, "tf2:test")
+	for _, flagPair := range [][2]string{
+		{"--memory", "2g"},
+		{"--cpus", "2"},
+		{"--pids-limit", "512"},
+		{"--log-opt", "max-size=50m"},
+	} {
+		idx := slices.Index(args, flagPair[0])
+		if idx == -1 || idx >= imageIndex || idx+1 >= len(args) || args[idx+1] != flagPair[1] {
+			t.Fatalf("missing or misplaced %s %s in %v", flagPair[0], flagPair[1], args)
+		}
+	}
+	joined := strings.Join(args, " ")
+	for _, forbidden := range []string{
+		"DEMOS_TF_APIKEY=",
+		"LOGS_TF_APIKEY=",
+		"MGE_LOGS_APIKEY=",
+		"MGE_LOGS_UPLOAD_URL=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("empty/disabled credential env %s must be omitted: %s", forbidden, joined)
+		}
+	}
+}
+
+func TestBuildRunArgsPassesEnabledCredentials(t *testing.T) {
+	args := BuildRunArgs(ContainerConfig{
+		Name:             "mvm-creds",
+		Image:            "tf2:test",
+		DemosTFAPIKey:    "demo-key",
+		LogsTFAPIKey:     "logs-key",
+		MGELogsEnabled:   true,
+		MGELogsUploadURL: "https://mge.example/upload",
+		MGELogsAPIKey:    "mge-key",
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"DEMOS_TF_APIKEY=demo-key",
+		"LOGS_TF_APIKEY=logs-key",
+		"MGE_LOGS_UPLOAD_URL=https://mge.example/upload",
+		"MGE_LOGS_APIKEY=mge-key",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing enabled env %s in %s", want, joined)
+		}
+	}
+}
+
 func TestBuildRunArgsProvidesValidatedStartupMapWithBadlandsCommandFallback(t *testing.T) {
 	tests := []struct {
 		name     string
