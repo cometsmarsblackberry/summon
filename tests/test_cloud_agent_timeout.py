@@ -17,7 +17,8 @@ from app.models import (
     CloudInstance, EnabledLocation, EndReason, Provider, Reservation,
     ReservationStatus, RuntimeKind,
 )
-from app.routers import internal, reservations
+from app.routers import internal
+from app.services import booking
 from app.services import orchestrator
 from app.services.cloud_provider import CloudInstanceData, CloudProviderError
 
@@ -205,7 +206,7 @@ class CloudAgentTimeoutTests(unittest.IsolatedAsyncioTestCase):
             r = await db.get(Reservation, 1)
             self.assertTrue(r.cloud_retry_pending)
             await end_reservation(r, db, end_reason=EndReason.OWNER)
-        await reservations.provision_reservation_background(1, self.url)
+        await booking.provision_reservation_background(1, self.url)
         self.client.create_instance.assert_not_called()
         async with self.sessions() as db:
             r = await db.get(Reservation, 1)
@@ -226,7 +227,7 @@ class CloudAgentTimeoutTests(unittest.IsolatedAsyncioTestCase):
               patch.object(main.status, "schedule_vultr_account_refresh"),
               patch("app.services.timer.restore_expiry_timers", AsyncMock()),
               patch("app.services.server_liveness.check_active_servers", AsyncMock()),
-              patch.object(reservations, "provision_reservation_background", AsyncMock()) as start):
+              patch.object(booking, "provision_reservation_background", AsyncMock()) as start):
             async with main.lifespan(main.app):
                 await asyncio.sleep(0)
                 start.assert_awaited_once_with(1, self.url)
@@ -236,7 +237,7 @@ class CloudAgentTimeoutTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             (await db.get(Reservation, 1)).ends_at = utcnow()
             await db.commit()
-        await reservations.provision_reservation_background(1, self.url)
+        await booking.provision_reservation_background(1, self.url)
         self.client.create_instance.assert_not_called()
         async with self.sessions() as db:
             r = await db.get(Reservation, 1)

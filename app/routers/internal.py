@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +23,7 @@ from app.utils.upload_links import is_allowed_upload_url
 from app.services.mge_logs import fetch_duel_title, mge_log_url, parse_mge_log_url
 from app.utils.maps import is_valid_map_name
 from app.services.competitive_configs import reservation_auto_config_league
+from app.services.runtime import update_provisioning_reservation
 from app.services import server_liveness
 
 
@@ -953,13 +954,29 @@ async def _handle_instant_ready(
             "message": "No SDR FakeIP was detected on an SDR-only host",
         }, db)
         return
+    # A cancellation or a fallback can commit after the host reader loaded
+    # this assignment. Activate only while this exact lease is still wanted.
+    if not await update_provisioning_reservation(
+        reservation, db,
+        Reservation.runtime_kind == RuntimeKind.INSTANT,
+        select(InstantAssignment.id).where(
+            InstantAssignment.id == assignment.id,
+            InstantAssignment.reservation_id == reservation.id,
+            InstantAssignment.closed_at.is_(None),
+            InstantAssignment.state != "stopping",
+        ).exists(),
+        allow_active=True, status=ReservationStatus.ACTIVE,
+        started_at=func.coalesce(Reservation.started_at, now), empty_since=now,
+    ):
+        await db.commit()
+        await send_instant_command(
+            host.id, _instant_reconcile_command("server.stop", assignment, reason="not_desired"),
+        )
+        return
     _warn_if_rcon_gateway_missing(reservation, data)
     assignment.state = "ready"
     assignment.ready_at = assignment.ready_at or now
     assignment.container_id = str(data.get("container_id") or "")[:128] or assignment.container_id
-    reservation.status = ReservationStatus.ACTIVE
-    reservation.started_at = reservation.started_at or now
-    reservation.empty_since = now
     if host.sdr_only:
         reservation.direct_ip = None
         reservation.direct_port = None
@@ -1029,7 +1046,7 @@ async def _handle_instant_failed(
         defer_cloud=True,
     )
     if provision_cloud:
-        from app.routers.reservations import provision_reservation_background
+        from app.services.booking import provision_reservation_background
         task = asyncio.create_task(provision_reservation_background(
             reservation.id, settings.database_url
         ))
@@ -1456,17 +1473,43 @@ async def handle_server_ready(instance_id: str, data: dict):
         logger.info(f"Server ready: {instance_id} at {connect_ip}:{connect_port} (no SDR)")
     
     async with async_session_maker() as db:
-        # Find reservation for this instance (match PROVISIONING or ENDED)
         result = await db.execute(
-            select(Reservation)
-            .join(CloudInstance)
-            .where(CloudInstance.instance_id == instance_id)
-            .where(Reservation.status.in_([ReservationStatus.PROVISIONING, ReservationStatus.ENDED]))
+            select(Reservation, CloudInstance)
+            .join(CloudInstance, CloudInstance.current_reservation_id == Reservation.id)
+            .where(
+                CloudInstance.instance_id == instance_id,
+                Reservation.instance_id == CloudInstance.id,
+                Reservation.status.in_([ReservationStatus.PROVISIONING, ReservationStatus.ENDED]),
+            )
         )
-        reservation = result.scalar_one_or_none()
-
-        if not reservation:
+        row = result.one_or_none()
+        if not row:
             return
+        reservation, cloud_instance = row
+        cloud_id = cloud_instance.id
+
+        if reservation.status == ReservationStatus.PROVISIONING:
+            # Finish provider I/O before taking a write lock. A timeout,
+            # cancellation or handover may win while the lookup is in flight.
+            if not real_ip:
+                real_ip = await _fetch_provider_public_ip(cloud_instance, reservation.location, db)
+            now = datetime.now(timezone.utc)
+            if not await update_provisioning_reservation(
+                reservation, db,
+                Reservation.runtime_kind == RuntimeKind.CLOUD,
+                Reservation.instance_id == cloud_id,
+                select(CloudInstance.id).where(
+                    CloudInstance.id == cloud_id,
+                    CloudInstance.instance_id == instance_id,
+                    CloudInstance.current_reservation_id == reservation.id,
+                ).exists(),
+                status=ReservationStatus.ACTIVE,
+                started_at=func.coalesce(Reservation.started_at, now), empty_since=now,
+            ):
+                # Release SQLite's write lock before waiting on a handover.
+                await db.commit()
+                if reservation.status != ReservationStatus.ENDED:
+                    return
 
         if reservation.status == ReservationStatus.ENDED:
             # User cancelled during provisioning — warm pool or destroy based on billing model
@@ -1476,43 +1519,27 @@ async def handle_server_ready(instance_id: str, data: dict):
                 is_hourly_billing,
                 release_to_warm_pool,
             )
-            async with cloud_instance_lock(reservation.instance_id):
+            async with cloud_instance_lock(cloud_id):
                 # The boot may have been handed to another reservation since the lookup.
                 current_reservation_id = (await db.execute(
                     select(CloudInstance.current_reservation_id)
-                    .where(CloudInstance.id == reservation.instance_id)
+                    .where(CloudInstance.id == cloud_id, CloudInstance.instance_id == instance_id)
                 )).scalar_one_or_none()
                 if current_reservation_id != reservation.id:
                     return
                 if await is_hourly_billing(reservation.location, db):
                     logger.info(f"Cancelled reservation #{reservation.reservation_number} server ready — releasing to warm pool")
-                    await release_to_warm_pool(reservation.instance_id, db)
+                    await release_to_warm_pool(cloud_id, db)
                 else:
                     logger.info(f"Cancelled reservation #{reservation.reservation_number} server ready — destroying (per-second billing)")
-                    await destroy_instance(reservation.instance_id, db)
+                    await destroy_instance(cloud_id, db)
             return
 
         # Normal PROVISIONING → ACTIVE transition
         _warn_if_rcon_gateway_missing(reservation, data)
-        reservation.status = ReservationStatus.ACTIVE
-        if not reservation.started_at:
-            reservation.started_at = datetime.now(timezone.utc)
-        reservation.empty_since = datetime.now(timezone.utc)  # Auto-end timer starts when server is ready
-
-        # Also update the CloudInstance status
-        instance_result = await db.execute(
-            select(CloudInstance).where(CloudInstance.id == reservation.instance_id)
-        )
-        cloud_instance = instance_result.scalar_one_or_none()
-        if cloud_instance:
-            cloud_instance.status = "active"
-
-            # Fetch public IP from cloud provider if agent didn't provide a usable one
-            if not real_ip:
-                real_ip = await _fetch_provider_public_ip(cloud_instance, reservation.location, db)
-
-            if real_ip:
-                cloud_instance.ip_address = real_ip
+        cloud_instance.status = "active"
+        if real_ip:
+            cloud_instance.ip_address = real_ip
 
         # Store the connect address (SDR FakeIP if available, otherwise real IP)
         reservation.sdr_ip = connect_ip
@@ -1668,7 +1695,7 @@ async def handle_boot_failed(
 async def retry_provision_after_boot_failure(reservation_id: int):
     """Retry provisioning after a boot failure, with a short delay."""
     await asyncio.sleep(5)
-    from app.routers.reservations import provision_reservation_background
+    from app.services.booking import provision_reservation_background
     await provision_reservation_background(reservation_id, settings.database_url)
 
 

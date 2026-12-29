@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +43,10 @@ class Settings(BaseSettings):
 
     # API docs exposure. Defaults to enabled on localhost and disabled elsewhere.
     expose_api_docs: bool | None = None
+
+    # Private reservation API. Validate the JSON in api_auth so bad integration
+    # configuration disables API access without taking down the website.
+    api_clients: str = Field(default="[]", repr=False, exclude=True)
     
     # Admin Steam IDs (comma-separated)
     admin_steam_ids: str = ""
