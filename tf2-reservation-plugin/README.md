@@ -64,7 +64,7 @@ countdown. Both commands also support SourceMod's silent `/pause` and
 
 | Chat command | Description |
 | --- | --- |
-| `!admin` | Open the Summon menu for reservation information, maps, configs, restarts, and ending or cancelling the reservation. |
+| `!admin` | Open the Summon menu for reservation information, maps, Mann vs. Machine controls (on MvM maps), configs, restarts, and ending or cancelling the reservation. |
 | `!end` | Start a 10-second countdown, notify the backend, and then remove all players. |
 | `!cancel` | Cancel an active `!end` countdown. |
 | `!changemap <map>`, `!map <map>` | Change to a local map or download a missing map through `mapdownloader.smx`. [Part of a name](#partial-map-names) is enough. |
@@ -77,6 +77,7 @@ These work only on [Mann vs. Machine](#mann-vs-machine) maps:
 
 | Chat command | Description |
 | --- | --- |
+| `!mvm` | Open a menu for Mann vs. Machine controls: starting or restarting the wave, jumping to a wave, changing missions, giving or taking cash, collecting cash, destroying a tank, and panic. Also available from `!admin` on MvM maps. |
 | `!wave <number>` | Change to a wave of the mission. Players get all the money of the waves before it, and their upgrades are refunded. |
 | `!wave_start` | Start the next wave now, without the ready-up. |
 | `!wave_restart` | Restart the running wave. As after losing it, players go back to the upgrades they had when the wave before it ended, and get back the cash they spent since. |

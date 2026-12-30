@@ -5,7 +5,7 @@
  * Commands: !admin, !reservation, !res, !who, !end, !cancel,
  *           !changemap, !map, !config, !cfg, !restart, !command, !cmd, !rcon,
  *           !pause, !unpause
- *           On Mann vs. Machine maps: !wave, !wave_start, !wave_restart,
+ *           On Mann vs. Machine maps: !mvm, !wave, !wave_start, !wave_restart,
  *           !addcash, !removecash, !collect_cash, !panic, !kill_tank,
  *           !mission
  */
@@ -324,6 +324,7 @@ public void OnPluginStart()
     // Mann vs. Machine
     LoadTranslations("common.phrases");
     g_mMvMPlayerCash = new StringMap();
+    RegConsoleCmd("sm_mvm", Command_MvMMenu, "Open the Mann vs. Machine menu (owner only)");
     RegConsoleCmd("sm_wave", Command_MvMWave, "Change to a wave of the mission (owner only)");
     RegConsoleCmd("sm_wave_start", Command_MvMWaveStart, "Start the next wave now (owner only)");
     RegConsoleCmd("sm_wave_restart", Command_MvMWaveRestart, "Restart the current wave (owner only)");
@@ -3005,6 +3006,8 @@ void ShowOwnerAdminMenu(int client)
     menu.SetTitle(title);
     menu.AddItem("reservation", "Reservation Information");
     menu.AddItem("map", "Change Map");
+    if (IsMannVsMachine() && GetMvMResource() != -1)
+        menu.AddItem("mvm", "Mann vs. Machine");
     menu.AddItem("config", "Load Competitive Config");
     menu.AddItem("restart", "Restart Match");
 
@@ -3035,6 +3038,11 @@ public int OwnerAdminMenuHandler(Menu menu, MenuAction action, int param1, int p
             Command_Reservation(param1, 0);
         else if (StrEqual(info, "map"))
             ShowOwnerMapMenu(param1);
+        else if (StrEqual(info, "mvm"))
+        {
+            if (CanUseMvMCommand(param1))
+                ShowMvMMenu(param1);
+        }
         else if (StrEqual(info, "config"))
             ShowLeagueMenu(param1);
         else if (StrEqual(info, "restart"))
@@ -3461,6 +3469,412 @@ bool IsMvMWaveRunning()
     return GetEntProp(res, Prop_Send, "m_bMannVsMachineBetweenWaves") == 0;
 }
 
+public Action Command_MvMMenu(int client, int args)
+{
+    if (client == 0)
+    {
+        ReplyMvM(client, true, "The !mvm menu is only available in game.");
+        return Plugin_Handled;
+    }
+    if (!CanUseMvMCommand(client))
+        return Plugin_Handled;
+
+    ShowMvMMenu(client);
+    return Plugin_Handled;
+}
+
+void ShowMvMMenu(int client)
+{
+    Menu menu = new Menu(MvMMenuHandler);
+
+    int total = GetMvMWaveTotal();
+    if (total > 0)
+        menu.SetTitle("Mann vs. Machine (Wave %d/%d)", GetMvMWave(), total);
+    else
+        menu.SetTitle("Mann vs. Machine");
+
+    menu.ExitBackButton = true;
+
+    if (IsMvMWaveRunning())
+        menu.AddItem("wave_restart", "Restart Wave");
+    else
+        menu.AddItem("wave_start", "Start Wave");
+
+    menu.AddItem("wave", "Jump to Wave");
+    menu.AddItem("mission", "Change Mission");
+    menu.AddItem("cash", "Give / Take Cash");
+    menu.AddItem("collect_cash", "Collect All Cash");
+    menu.AddItem("kill_tank", "Kill Tank");
+    menu.AddItem("panic", "Panic (Destroy All Robots & Tanks)");
+    menu.Display(client, 30);
+}
+
+public int MvMMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[32];
+        menu.GetItem(param2, info, sizeof(info));
+
+        if (StrEqual(info, "wave_start"))
+        {
+            Command_MvMWaveStart(param1, 0);
+        }
+        else if (StrEqual(info, "wave_restart"))
+        {
+            ShowMvMConfirmMenu(param1, "wave_restart", "Restart the current wave?");
+        }
+        else if (StrEqual(info, "wave"))
+        {
+            ShowMvMWaveMenu(param1);
+        }
+        else if (StrEqual(info, "mission"))
+        {
+            ArrayList missions = GetMvMMissions();
+            if (missions.Length == 0)
+            {
+                ReplyMvM(param1, true, "No missions were found for this map.");
+                ShowMvMMenu(param1);
+            }
+            else
+            {
+                ShowMvMMissions(param1, missions, "Change Mission", true);
+            }
+            delete missions;
+        }
+        else if (StrEqual(info, "cash"))
+        {
+            ShowMvMCashTargetMenu(param1);
+        }
+        else if (StrEqual(info, "collect_cash"))
+        {
+            Command_MvMCollectCash(param1, 0);
+        }
+        else if (StrEqual(info, "kill_tank"))
+        {
+            ShowMvMKillTankMenu(param1);
+        }
+        else if (StrEqual(info, "panic"))
+        {
+            ShowMvMConfirmMenu(param1, "panic", "Destroy all robots and tanks?");
+        }
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (IsOwner(param1))
+            ShowOwnerAdminMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+void ShowMvMConfirmMenu(int client, const char[] actionName, const char[] title)
+{
+    Menu menu = new Menu(MvMConfirmMenuHandler);
+    menu.SetTitle("%s", title);
+    menu.ExitBackButton = true;
+    menu.AddItem("cancel", "No, go back");
+    menu.AddItem(actionName, "Yes, continue");
+    menu.Display(client, 30);
+}
+
+public int MvMConfirmMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[32];
+        menu.GetItem(param2, info, sizeof(info));
+
+        if (StrEqual(info, "wave_restart"))
+            Command_MvMWaveRestart(param1, 0);
+        else if (StrEqual(info, "panic"))
+            Command_MvMPanic(param1, 0);
+        else
+            ShowMvMMenu(param1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+void ShowMvMWaveMenu(int client)
+{
+    int total = GetMvMWaveTotal();
+    if (total < 1)
+    {
+        ReplyMvM(client, true, "This mission has no waves.");
+        ShowMvMMenu(client);
+        return;
+    }
+
+    int current = GetMvMWave();
+    Menu menu = new Menu(MvMWaveMenuHandler);
+    menu.SetTitle("Jump to Wave");
+    menu.ExitBackButton = true;
+
+    char info[8];
+    char label[32];
+    for (int wave = 1; wave <= total; wave++)
+    {
+        IntToString(wave, info, sizeof(info));
+        Format(label, sizeof(label), "Wave %d%s", wave, wave == current ? " (current)" : "");
+        menu.AddItem(info, label);
+    }
+
+    menu.Display(client, 30);
+}
+
+public int MvMWaveMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[8];
+        menu.GetItem(param2, info, sizeof(info));
+        JumpToMvMWave(param1, StringToInt(info));
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+void ShowMvMCashTargetMenu(int client)
+{
+    Menu menu = new Menu(MvMCashTargetMenuHandler);
+    menu.SetTitle("Give / Take Cash - Target");
+    menu.ExitBackButton = true;
+    menu.AddItem("all", "Everyone on RED");
+
+    char info[16];
+    char label[MAX_NAME_LENGTH + 24];
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsMvMDefender(i))
+            continue;
+
+        IntToString(GetClientUserId(i), info, sizeof(info));
+        Format(label, sizeof(label), "%N ($%d)", i, GetEntProp(i, Prop_Send, "m_nCurrency"));
+        menu.AddItem(info, label);
+    }
+
+    menu.Display(client, 30);
+}
+
+public int MvMCashTargetMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[16];
+        menu.GetItem(param2, info, sizeof(info));
+        ShowMvMCashAmountMenu(param1, info);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+void ShowMvMCashAmountMenu(int client, const char[] targetInfo)
+{
+    Menu menu = new Menu(MvMCashAmountMenuHandler);
+
+    if (StrEqual(targetInfo, "all"))
+    {
+        menu.SetTitle("Cash - Everyone on RED");
+    }
+    else
+    {
+        int target = GetClientOfUserId(StringToInt(targetInfo));
+        if (!IsMvMDefender(target))
+        {
+            delete menu;
+            ReplyMvM(client, true, "That player is no longer on RED.");
+            ShowMvMCashTargetMenu(client);
+            return;
+        }
+        menu.SetTitle("Cash - %N ($%d)", target, GetEntProp(target, Prop_Send, "m_nCurrency"));
+    }
+
+    menu.ExitBackButton = true;
+
+    static const int amounts[] = {500, 1000, 2500, 5000, -500, -1000, -5000};
+    static const char labels[][] = {"+$500", "+$1,000", "+$2,500", "+$5,000", "-$500", "-$1,000", "-$5,000"};
+    char info[32];
+    for (int i = 0; i < sizeof(amounts); i++)
+    {
+        Format(info, sizeof(info), "%s:%d", targetInfo, amounts[i]);
+        menu.AddItem(info, labels[i]);
+    }
+
+    menu.Display(client, 30);
+}
+
+public int MvMCashAmountMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[32];
+        menu.GetItem(param2, info, sizeof(info));
+
+        char targetInfo[16];
+        int sep = FindCharInString(info, ':');
+        if (sep <= 0 || sep >= sizeof(targetInfo))
+            return 0;
+
+        strcopy(targetInfo, sizeof(targetInfo), info);
+        targetInfo[sep] = '\0';
+
+        int signedAmount = StringToInt(info[sep + 1]);
+        bool remove = signedAmount < 0;
+        int amount = remove ? -signedAmount : signedAmount;
+        if (amount < 1 || amount > MAX_MVM_CASH)
+            return 0;
+
+        int targets[MAXPLAYERS + 1];
+        int targetCount = 0;
+        bool everyone = StrEqual(targetInfo, "all");
+        if (everyone)
+        {
+            for (int i = 1; i <= MaxClients; i++)
+            {
+                if (IsMvMDefender(i))
+                    targets[targetCount++] = i;
+            }
+        }
+        else
+        {
+            int target = GetClientOfUserId(StringToInt(targetInfo));
+            if (!IsMvMDefender(target))
+            {
+                ReplyMvM(param1, true, "That player is no longer on RED.");
+                ShowMvMCashTargetMenu(param1);
+                return 0;
+            }
+            targets[targetCount++] = target;
+        }
+
+        ApplyMvMCash(param1, remove, amount, everyone, targets, targetCount);
+        ShowMvMCashAmountMenu(param1, targetInfo);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMCashTargetMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
+void ShowMvMKillTankMenu(int client)
+{
+    Menu menu = new Menu(MvMKillTankMenuHandler);
+    menu.SetTitle("Kill Tank");
+    menu.ExitBackButton = true;
+
+    int count = 0;
+    int entity = -1;
+    char info[16];
+    char label[64];
+    while ((entity = FindEntityByClassname(entity, "tank_boss")) != -1)
+    {
+        count++;
+        IntToString(EntIndexToEntRef(entity), info, sizeof(info));
+        Format(
+            label, sizeof(label), "Tank %d (%d / %d HP)",
+            count,
+            GetEntProp(entity, Prop_Data, "m_iHealth"),
+            GetEntProp(entity, Prop_Data, "m_iMaxHealth")
+        );
+        menu.AddItem(info, label);
+    }
+
+    if (count == 0)
+    {
+        delete menu;
+        ReplyMvM(client, false, "There are no tanks on the map.");
+        ShowMvMMenu(client);
+        return;
+    }
+
+    menu.Display(client, 30);
+}
+
+public int MvMKillTankMenuHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        if (!CanUseMvMCommand(param1))
+            return 0;
+
+        char info[16];
+        menu.GetItem(param2, info, sizeof(info));
+
+        int entity = EntRefToEntIndex(StringToInt(info));
+        char className[32];
+        if (entity != INVALID_ENT_REFERENCE && IsValidEntity(entity)
+            && GetEntityClassname(entity, className, sizeof(className))
+            && StrEqual(className, "tank_boss"))
+        {
+            DestroyMvMEntity(entity);
+            AnnounceMvM(param1, "Destroyed a tank.");
+        }
+        else
+        {
+            ReplyMvM(param1, false, "That tank is already gone.");
+        }
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMMenu(param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
+    }
+    return 0;
+}
+
 public Action Command_MvMWave(int client, int args)
 {
     if (!CanUseMvMCommand(client))
@@ -3478,6 +3892,19 @@ public Action Command_MvMWave(int client, int args)
         return Plugin_Handled;
     }
 
+    JumpToMvMWave(client, wave);
+    return Plugin_Handled;
+}
+
+void JumpToMvMWave(int client, int wave)
+{
+    int total = GetMvMWaveTotal();
+    if (wave < 1 || wave > total)
+    {
+        ReplyMvM(client, true, "Wave %d is out of range (1-%d).", wave, total);
+        return;
+    }
+
     // The game's own command does all of it, but wants sv_cheats, so its
     // cheat flag is off while it runs. ServerCommand only queues a command,
     // and the queue runs in order, so the second one puts the flag back as
@@ -3487,7 +3914,7 @@ public Action Command_MvMWave(int client, int args)
     if (flags == INVALID_FCVAR_FLAGS)
     {
         ReplyMvM(client, true, "The game's wave command is unavailable.");
-        return Plugin_Handled;
+        return;
     }
     g_bMvMWaveJump = true;
     SetCommandFlags(MVM_JUMP_COMMAND, flags & ~FCVAR_CHEAT);
@@ -3495,7 +3922,6 @@ public Action Command_MvMWave(int client, int args)
     ServerCommand("sm_summon_wave_jump_done");
 
     AnnounceMvM(client, "Changing to wave %d of %d.", wave, total);
-    return Plugin_Handled;
 }
 
 public Action Command_MvMWaveJumpDone(int args)
@@ -3595,6 +4021,11 @@ void HandleMvMCashCommand(int client, int args, bool remove)
         }
     }
 
+    ApplyMvMCash(client, remove, amount, everyone, targets, targetCount);
+}
+
+void ApplyMvMCash(int client, bool remove, int amount, bool everyone, const int[] targets, int targetCount)
+{
     int changes[MAXPLAYERS + 1];
     int mostTaken = 0;
     bool same = true;
@@ -3976,7 +4407,7 @@ void GetCurrentMvMMission(char[] mission, int missionSize)
     strcopy(mission, missionSize, path[FindCharInString(path, '/', true) + 1]);
 }
 
-void ShowMvMMissions(int client, ArrayList missions, const char[] title)
+void ShowMvMMissions(int client, ArrayList missions, const char[] title, bool backToMvM = false)
 {
     char current[MAX_MAP_NAME_LENGTH];
     GetCurrentMvMMission(current, sizeof(current));
@@ -3986,6 +4417,8 @@ void ShowMvMMissions(int client, ArrayList missions, const char[] title)
     {
         menu = new Menu(MvMMissionMenuHandler);
         menu.SetTitle("%s", title);
+        if (backToMvM)
+            menu.ExitBackButton = true;
     }
 
     char mission[MAX_MAP_NAME_LENGTH];
@@ -4025,6 +4458,11 @@ public int MvMMissionMenuHandler(Menu menu, MenuAction action, int param1, int p
             ChangeMvMMission(param1, mission);
         else
             ReplyMvM(param1, true, "That mission is for another map.");
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+    {
+        if (CanUseMvMCommand(param1))
+            ShowMvMMenu(param1);
     }
     else if (action == MenuAction_End)
     {
