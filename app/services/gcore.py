@@ -23,6 +23,20 @@ GCORE_API_BASE = "https://api.gcore.com/cloud"
 # Default instance flavor
 GCORE_FLAVOR = "g1-standard-1-2"
 
+# Flavors to try when a region rejects the requested one, preferred first;
+# selection is limited to the flavors each region has enabled. Gcore enables
+# and disables flavor families per region, so a working plan can stop working.
+GCORE_FALLBACK_FLAVORS = (
+    "g2-cpu-2-2",
+    "g3a-cpu-2-2",
+    "g1-cpu-2-2",
+    "g0-standard-2-4",
+)
+
+# Responses that refuse a create request outright. Gcore uses 400 or 403 for a
+# disabled flavor. Nothing was created, so another flavor is safe to try.
+CREATE_REJECTED_STATUS_CODES = (400, 403, 404)
+
 # Fedora CoreOS 42 x64 image ID
 GCORE_FCOS_IMAGE = "fedora-coreos-42-x64"
 
@@ -123,6 +137,69 @@ class GcoreClient(CloudProvider):
             if volume_type in available:
                 return volume_type
         return "standard"
+
+    async def _get_fallback_flavors(self, region_id: int, rejected: str) -> list[str]:
+        """List the fallback flavors a region has enabled, preferred first.
+
+        Returns an empty list if the region's flavors can't be read.
+        """
+        try:
+            data = await self._request(
+                "GET", f"/flavors/{self.project_id}/{region_id}"
+            )
+        except (CloudProviderError, httpx.HTTPError) as e:
+            logger.warning(f"Could not read flavors for Gcore region {region_id}: {e}")
+            return []
+
+        enabled = {
+            flavor.get("flavor_name")
+            for flavor in data.get("results") or []
+            if not flavor.get("disabled")
+        }
+        return [
+            flavor for flavor in GCORE_FALLBACK_FLAVORS
+            if flavor in enabled and flavor != rejected
+        ]
+
+    async def _submit_create(self, region_id: int, payload: dict) -> dict:
+        """Send a create request, trying fallback flavors if it is rejected.
+
+        Only an outright rejection moves on to another flavor. After a timeout
+        or server error the instance may exist, so those are raised as they are.
+        """
+        async def submit(flavor: str) -> dict:
+            return await self._request(
+                "POST",
+                f"/instances/{self.project_id}/{region_id}",
+                json={**payload, "flavor": flavor},
+                api_version="v2",
+            )
+
+        requested = payload["flavor"]
+        try:
+            return await submit(requested)
+        except CloudProviderError as e:
+            if e.status_code not in CREATE_REJECTED_STATUS_CODES:
+                raise
+            rejection = e
+
+        for flavor in await self._get_fallback_flavors(region_id, requested):
+            try:
+                data = await submit(flavor)
+            except CloudProviderError as e:
+                if e.status_code not in CREATE_REJECTED_STATUS_CODES:
+                    raise
+                logger.warning(
+                    f"Gcore region {region_id} also rejected fallback flavor {flavor}: {e}"
+                )
+                continue
+            logger.warning(
+                f"Gcore region {region_id} rejected flavor {requested} ({rejection}); "
+                f"using {flavor} instead. Update the instance plan for this location."
+            )
+            return data
+
+        raise rejection
 
     async def _wait_for_task(self, task_id: str) -> dict:
         """Poll a Gcore task until it completes.
@@ -289,7 +366,8 @@ class GcoreClient(CloudProvider):
             label: Instance name/label
             user_data: Ignition config (base64 encoded JSON)
             hostname: Optional hostname (used as instance name if provided)
-            plan: Optional flavor override
+            plan: Optional flavor override. If the region rejects it, the
+                first enabled flavor in GCORE_FALLBACK_FLAVORS is used.
 
         Returns:
             CloudInstanceData with new instance details
@@ -327,12 +405,7 @@ class GcoreClient(CloudProvider):
             payload["security_groups"] = [{"id": sg} for sg in security_groups]
 
         # Create instance (async - returns task ID)
-        data = await self._request(
-            "POST",
-            f"/instances/{self.project_id}/{region_id}",
-            json=payload,
-            api_version="v2",
-        )
+        data = await self._submit_create(region_id, payload)
 
         task_ids = data.get("tasks", [])
         if not task_ids:
