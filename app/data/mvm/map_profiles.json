@@ -35,6 +35,7 @@
     "bsp_sha256": "11db42959d466425bdc71e92c4cc6a0e1cc87d4458b1c753fbc8eaccd049918a",
     "default_done_relay": "wave_finished_relay",
     "default_start_relay": "wave_start_relay",
+    "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",
       "spawnbot_giant",
@@ -83,6 +84,7 @@
     "bsp_sha256": "264a3de1df443520d9118e51c48fe6246142cc336f78a64a414672c133d059c0",
     "default_done_relay": "wave_finished_relay",
     "default_start_relay": "wave_start_relay",
+    "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",
       "spawnbot_giant",
@@ -92,6 +94,7 @@
     ],
     "stock_popfile": "mvm_coaltown",
     "tank_paths": [
+      "boss_path_1",
       "boss_path_a1"
     ]
   },
@@ -126,6 +129,7 @@
     "bsp_sha256": "c07934467a69bb83cf97f014d5bdf2c479fe287f229b6e1fbb21be3160e7e4d0",
     "default_done_relay": "wave_finished_relay",
     "default_start_relay": "wave_start_relay",
+    "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",
       "spawnbot_invasion",
@@ -137,6 +141,7 @@
     ],
     "stock_popfile": "mvm_decoy",
     "tank_paths": [
+      "boss_path_1",
       "boss_path_a1",
       "boss_path_b1"
     ]
@@ -172,6 +177,7 @@
     "bsp_sha256": "a074ad8a3a2273f4cd19d95d457f10433914a06bfa4702f8595fb988dceaae4f",
     "default_done_relay": "wave_finished_relay",
     "default_start_relay": "wave_start_relay_666",
+    "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",
       "spawnbot_giant",
@@ -258,6 +264,7 @@
     "bsp_sha256": "456357c9622521b23d213ac55130cb1bbb18a125445758a421c08d80485b476e",
     "default_done_relay": "bombpath_wavefinished",
     "default_start_relay": "bombpath_arrows_clear_relay",
+    "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",
       "spawnbot_left",
@@ -309,6 +316,7 @@
     "bsp_sha256": "d3b0ad0680f455f28805cb231a4837b95c6620cd953f5b27039549538d660eab",
     "default_done_relay": "wave_finished_relay",
     "default_start_relay": "wave_start_relay_classic",
+    "default_tank_path": "tank_path_a_10",
     "spawns": [
       "flankers",
       "spawnbot",

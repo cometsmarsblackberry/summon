@@ -1,12 +1,12 @@
 """Strict parser, validator, and canonical serializer for vanilla TF2 MvM .pop files.
 
-Every uploaded popfile is treated as hostile input:
+Every uploaded popfile is treated as hostile input.
 - Bounded upload size, nesting depth, token length, and pre/post-expansion node counts.
 - Strict UTF-8 text hygiene (no NUL, no control/BiDi chars, no binary/archive headers).
-- Strict KeyValues lexer/parser with 1-based line numbers; no #include, no conditionals,
-  no extra roots, no duplicate single-value keys, no ambiguous escapes.
-- #base allowed only for SHA-256-verified trusted copies of robot_standard.pop,
-  robot_giant.pop, and robot_gatebot.pop.
+- Strict KeyValues parser with 1-based line numbers. No #include, conditionals,
+  extra roots, ambiguous escapes or duplicate single-value keys in emitted files.
+- Only pinned stock #base files reach TF2. A separately supplied template
+  library is parsed as untrusted text and inlined before validation.
 - Template inheritance checked for unresolved names, cycles, depth, expansion budget,
   and re-validated after expansion.
 - Map I/O outputs checked against reviewed per-map allowlists with no Param or Delay.
@@ -28,6 +28,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from app.services.mvm_popfile_compat import OPTIONAL_COSMETICS, prepare_bot
+
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "mvm"
 
@@ -39,6 +41,7 @@ MAX_DEPTH = 16
 MAX_PARSED_NODES = 20_000
 MAX_EXPANDED_NODES = 100_000
 MAX_TOKEN_LEN = 256
+_LIBRARY_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\.pop", re.ASCII | re.I)
 MAX_WAVES = 32
 MAX_WAVESPAWNS_PER_WAVE = 64
 MAX_WAVESPAWNS_PER_FILE = 256
@@ -51,15 +54,18 @@ MAX_ERRORS = 100
 MAX_WARNINGS = 100
 
 MAX_INVADERS = 22
-MAX_TOTAL_COUNT_PER_WAVESPAWN = 512
+MAX_UNPACED_COUNT = 512
+MAX_TOTAL_COUNT_PER_WAVESPAWN = 1024
 MAX_TOTAL_COUNT_PER_WAVE = 2048
 MAX_TANKS_PER_WAVE = 12
 MAX_LIVE_TANKS = 4
 TF2_DEFAULT_MAX_ACTIVE = 999
 MAX_CURRENCY = 30_000
-MAX_HEALTH = 200_000
+MAX_HEALTH = 3_000_000
 MAX_TANK_SPEED = 300.0
 MAX_WAIT_SECONDS = 300.0
+MAX_START_DELAY = 600.0
+MAX_SUPPORT_SECONDS = 1200  # Keep in sync with the plugin's wave deadline.
 MAX_MISSION_COOLDOWN_SECONDS = 1_000_000.0
 MIN_SUPPORT_WAIT_SECONDS = 1.0
 MAX_WAIT_WHEN_DONE = 120.0
@@ -95,6 +101,7 @@ _BINARY_MAGICS = (
 _NUMBER_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,64}$")
+_GROUP_NAME_RE = re.compile(r"[A-Za-z0-9_.&!\- ]{1,64}")
 _SAFE_TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _SAFE_SOUND_RE = re.compile(r"^[A-Za-z0-9_./\-]{1,128}$")
 _CONDITIONAL_RE = re.compile(r"^\[!?\$[A-Za-z0-9_]+\]$")
@@ -203,6 +210,11 @@ WAVESPAWN_SCALAR_SINGLE = {
     "totalcurrency": "TotalCurrency",
     "randomspawn": "RandomSpawn",
     "support": "Support",
+}
+_WARNING_SOUNDS = {
+    name.lower(): name for name in (
+        "StartWaveWarningSound", "FirstSpawnWarningSound", "LastSpawnWarningSound", "DoneWarningSound",
+    )
 }
 WAVESPAWN_SCALAR_MULTI = {
     "where": "Where",
@@ -428,6 +440,23 @@ class _Diagnostics:
         self.items: list[PopfileError] = []
         self.warnings: list[PopfileWarning] = []
         self.compatibility = compatibility
+        self.expanded_nodes = 0
+
+    def check_expansion(self, nodes: list[_Node], line: int, wave: int | None = None) -> bool:
+        """Charge templates, missions and wave spawns to one expansion budget."""
+        self.expanded_nodes += _count_nodes(nodes)
+        if self.expanded_nodes <= MAX_EXPANDED_NODES:
+            return True
+        self.add(line, "expansion_budget_exceeded",
+                 f"Popfile exceeds the post-expansion limit of {MAX_EXPANDED_NODES} nodes.", wave=wave)
+        return False
+
+    def repair(self, node: _Node, code: str, message: str, wave: int | None) -> None:
+        self.warn(node.line, code, message, field=node.key, wave=wave, requires_confirmation=True)
+
+    def replace(self, node: _Node, value: str, code: str, wave: int | None) -> None:
+        self.repair(node, code, f"Changed {node.key} from {node.value!r} to {value!r}.", wave)
+        node.value = value
 
     def warn(
         self,
@@ -500,6 +529,7 @@ class _MapProfile:
     stock_popfile: str
     spawns_map: dict[str, str]
     tank_paths_map: dict[str, str]
+    default_tank_path: str | None
     allowed_outputs_map: dict[tuple[str, str, str], tuple[str, str, str]]
     default_start_relay: str
     default_done_relay: str
@@ -552,6 +582,7 @@ def _load_map_profiles() -> dict[str, _MapProfile]:
             stock_popfile=entry["stock_popfile"],
             spawns_map=_ci_map(entry["spawns"]),
             tank_paths_map=_ci_map(entry["tank_paths"]),
+            default_tank_path=entry.get("default_tank_path"),
             allowed_outputs_map=outputs_map,
             default_start_relay=entry["default_start_relay"],
             default_done_relay=entry["default_done_relay"],
@@ -755,6 +786,7 @@ def _parse_tokens(
     errors: _Diagnostics,
     *,
     allow_base: bool = True,
+    library_name: str | None = None,
 ) -> tuple[list[tuple[str, int]], list[_Node]]:
     bases: list[tuple[str, int]] = []
     seen_bases: set[str] = set()
@@ -792,11 +824,11 @@ def _parse_tokens(
                     field="#base",
                 )
                 raise _ParseAbort()
-            if base_low not in ALLOWED_BASES_SET:
+            if base_low not in ALLOWED_BASES_SET and base_low != library_name:
                 errors.add(
                     base_tok.line,
                     "base_not_allowed",
-                    f"#base {base_val!r} is not allowed. Allowed: {', '.join(ALLOWED_BASES)}.",
+                    f"Supply {base_val!r} as a separate template file. Only stock #base files are installed.",
                     field="#base",
                 )
                 raise _ParseAbort()
@@ -1258,6 +1290,25 @@ def _validate_output_block(
         return None
     key = (event_low, target.lower(), action.lower())
     canonical = map_profile.allowed_outputs_map.get(key)
+    if canonical is None and errors.compatibility and action.lower() == "trigger":
+        # Only translate known wave lifecycle relays in their original event.
+        # The replacement must itself be an approved tuple on this map.
+        replacement = None
+        if event_low == "startwaveoutput" and target.lower() in ("wave_start_relay", "wave_start_relay_classic"):
+            replacement = map_profile.default_start_relay
+        elif event_low == "doneoutput" and target.lower() == "wave_finished_relay":
+            replacement = map_profile.default_done_relay
+        elif map_profile.map_name == "mvm_mannworks" and key in {
+            ("firstspawnoutput", "boss_spawn_relay", "trigger"),
+            ("onkilledoutput", "boss_dead_relay", "trigger"),
+        }:
+            errors.repair(node, "absent_relay_removed", f"Omitted {event_name} for missing Mannworks relay {target!r}.", wave)
+            return None
+        if replacement:
+            canonical = map_profile.allowed_outputs_map.get((event_low, replacement.lower(), "trigger"))
+            if canonical:
+                errors.repair(node, "wave_relay_replaced",
+                              f"Changed {event_name} from {target!r} to {replacement!r}. Map behavior may change.", wave)
     if canonical is None:
         errors.add(
             target_node.line,
@@ -1290,6 +1341,7 @@ def _validate_attributes_block(
     wave: int | None = None,
     is_item_attrs: bool = False,
     from_trusted_base: bool = False,
+    expanded: bool = False,
 ) -> _Node | None:
     assert isinstance(node.value, list)
     if len(node.value) > MAX_ATTRIBUTES_PER_BLOCK:
@@ -1315,7 +1367,7 @@ def _validate_attributes_block(
             )
             continue
         kl = child.key.lower()
-        if kl in seen_keys:
+        if kl in seen_keys and not (errors.compatibility and kl in catalog.attr_bounds):
             errors.add(
                 child.line,
                 "duplicate_key",
@@ -1351,7 +1403,30 @@ def _validate_attributes_block(
                 field=child.key,
             )
             continue
+        if (errors.compatibility and kl == "override footstep sound set" and val_str.isascii()
+                and val_str.isdigit() and 10 < int(val_str) <= 255):
+            if not expanded:
+                errors.repair(child, "footstep_override_removed",
+                              f"Omitted unsupported footstep sound set {val_str}.", wave)
+            continue
+        # Packed paint colors and stock Halloween footprint IDs are integers.
+        if kl in ("set item tint rgb", "set item tint rgb 2") and val_str.isascii() and val_str.isdigit():
+            color = _parse_int(val_str, child.line, canon_attr, 0, 0xFFFFFF, errors, wave=wave)
+            if color is not None:
+                out_children.append(_Node(canon_attr, str(color), child.line))
+            continue
+        if kl == "spell: set halloween footstep type" and val_str in {
+            "8421376", "3100495", "5322826", "13595446", "8208497",
+        }:
+            out_children.append(_Node(canon_attr, val_str, child.line))
+            continue
+        if kl == "attach particle effect" and val_str in ("701", "702"):
+            out_children.append(_Node(canon_attr, val_str, child.line))
+            continue
         bounds = catalog.attr_bounds.get(kl, catalog.default_attr_bounds)
+        if from_trusted_base and kl == "move speed bonus" and val_str == "8":
+            # Valve's Major League Scout inherits this value from robot_giant.
+            bounds = (8, 8)
         num = _parse_float(
             val_str,
             child.line,
@@ -1365,6 +1440,17 @@ def _validate_attributes_block(
             continue
         out_children.append(_Node(canon_attr, _format_float(num), child.line))
 
+    if errors.compatibility and len(out_children) > 1:
+        # TF2 replaces a previous numeric attribute with the same definition.
+        # Validate every value first, including entries that get superseded.
+        effective = {}
+        for entry in out_children:
+            key = entry.key.lower()
+            if key in effective and not expanded:
+                errors.repair(entry, "attribute_overridden",
+                              f"Used the last {entry.key!r} value {entry.value} instead of {effective[key].value}.", wave)
+            effective[key] = entry
+        out_children = list(effective.values())
     if is_item_attrs and not has_itemname:
         errors.add(
             node.line,
@@ -1389,6 +1475,8 @@ def _validate_tfbot_fields(
     from_trusted_base: bool = False,
     check_required_class: bool = False,
 ) -> list[_Node]:
+    if errors.compatibility and check_required_class and not expanded and not in_event_change:
+        prepare_bot(nodes, catalog, errors, wave)
     if not from_trusted_base:
         _validate_structure_keys(
             nodes,
@@ -1421,6 +1509,7 @@ def _validate_tfbot_fields(
                     wave=wave,
                     is_item_attrs=False,
                     from_trusted_base=from_trusted_base,
+                    expanded=expanded,
                 )
                 if res is not None:
                     out.append(res)
@@ -1433,6 +1522,7 @@ def _validate_tfbot_fields(
                     wave=wave,
                     is_item_attrs=True,
                     from_trusted_base=from_trusted_base,
+                    expanded=expanded,
                 )
                 if res is not None:
                     out.append(res)
@@ -1534,6 +1624,11 @@ def _validate_tfbot_fields(
                     )
             canon = catalog.class_icons_map.get(icon)
             if canon is None:
+                if errors.compatibility and re.fullmatch(r"[a-zA-Z0-9_]{1,64}", val):
+                    if not expanded:
+                        errors.repair(node, "class_icon_fallback",
+                                      f"Omitted custom ClassIcon {val!r}. The stock or inherited HUD icon will be used.", wave)
+                    continue
                 errors.add(
                     node.line,
                     "unknown_class_icon",
@@ -1629,6 +1724,10 @@ def _validate_tfbot_fields(
                 continue
             canon = catalog.items_map.get(val.lower())
             if canon is None:
+                if errors.compatibility and val.lower() in OPTIONAL_COSMETICS:
+                    if not expanded:
+                        errors.repair(node, "cosmetic_removed", f"Omitted unsupported cosmetic {val!r}.", wave)
+                    continue
                 errors.add(
                     node.line,
                     "unknown_item",
@@ -1829,6 +1928,9 @@ def _validate_tank_block(
             if n is not None:
                 out.append(_Node("Health", str(n), child.line))
         elif kl == "speed":
+            if errors.compatibility and _NUMBER_RE.fullmatch(val) and MAX_TANK_SPEED < float(val) <= 500:
+                val = _format_float(MAX_TANK_SPEED)
+                errors.replace(child, val, "tank_speed_adjusted", wave)
             f = _parse_float(val, child.line, "Speed", 1.0, MAX_TANK_SPEED, errors, wave=wave)
             if f is not None:
                 out.append(_Node("Speed", _format_float(f), child.line))
@@ -1848,6 +1950,18 @@ def _validate_tank_block(
                 )
                 continue
             canon_path = map_profile.tank_paths_map.get(val.lower())
+            if not canon_path and errors.compatibility:
+                # Common route names used by editors for the A/B lanes.
+                route = {
+                    ("mvm_bigrock", "tank_path_a_1"): "boss_path_1",
+                    ("mvm_coaltown", "tank_path_a_1"): "boss_path_1",
+                    ("mvm_mannworks", "tank_path_a_1"): "boss_path_1",
+                    ("mvm_mannworks", "tank_path_b_1"): "boss_path2_1",
+                }.get((map_profile.map_name, val.lower()))
+                if route:
+                    canon_path = map_profile.tank_paths_map.get(route)
+                    if canon_path:
+                        errors.replace(child, canon_path, "tank_route_replaced", wave)
             if canon_path is None:
                 errors.add(
                     child.line,
@@ -1858,7 +1972,11 @@ def _validate_tank_block(
                 )
                 continue
             out.append(_Node("StartingPathTrackNode", canon_path, child.line))
-    if not has_path:
+    if not has_path and errors.compatibility and map_profile.default_tank_path in map_profile.tank_paths_map:
+        path = map_profile.default_tank_path
+        out.append(_Node("StartingPathTrackNode", path, node.line))
+        errors.repair(node, "tank_route_added", f"Selected the map's default tank route {path!r}.", wave)
+    elif not has_path:
         errors.add(
             node.line,
             "missing_tank_path",
@@ -1885,12 +2003,54 @@ class _WaveSpawnInfo:
     total_currency: int
 
 
+def _single_robot_spawner(node: _Node) -> bool:
+    if node.key.lower() == "tfbot":
+        return True
+    if node.key.lower() != "randomchoice" or not node.value:
+        return False
+    return all(
+        option.is_block and (
+            option.key.lower() == "tfbot"
+            or (option.key.lower() == "squad" and len(option.value) == 1
+                and option.value[0].is_block and option.value[0].key.lower() == "tfbot")
+        )
+        for option in node.value
+    )
+
+
+def _fit_support_budget(
+    fields: dict[str, _Node], errors: _Diagnostics, wave: int,
+) -> None:
+    """Bound accounting for unlimited robot support without making it finite."""
+    count = fields.get("totalcount")
+    wait = fields.get("waitbetweenspawns")
+    batch = fields.get("spawncount")
+    if not (count and wait and batch and "maxactive" in fields
+            and _INT_RE.fullmatch(count.value) and _INT_RE.fullmatch(batch.value)
+            and _NUMBER_RE.fullmatch(wait.value)):
+        return
+    raw_count = int(count.value)
+    if not (MAX_TOTAL_COUNT_PER_WAVESPAWN < raw_count <= 10_000
+            and 1 <= int(batch.value) <= MAX_INVADERS and 1 <= float(wait.value) <= MAX_SUPPORT_SECONDS):
+        return
+    # TF2 keeps spawning Support 1 until the objectives finish. TotalCount
+    # controls currency distribution. Budget one initial batch plus enough
+    # batches for the entire watchdog interval, ignoring all start delays.
+    budget = (1 + math.ceil(MAX_SUPPORT_SECONDS / float(wait.value))) * int(batch.value)
+    if budget > MAX_TOTAL_COUNT_PER_WAVESPAWN:
+        return
+    errors.replace(count, str(budget), "support_count_adjusted", wave)
+    currency = fields.get("totalcurrency")
+    if currency and _INT_RE.fullmatch(currency.value) and 0 < int(currency.value) <= 1_000_000:
+        adjusted = int(currency.value) * budget // raw_count
+        errors.replace(currency, str(adjusted), "support_currency_adjusted", wave)
+
+
 def _validate_wavespawn_block(
     node: _Node,
     catalog: _Catalog,
     map_profile: _MapProfile,
     all_templates: dict[str, tuple[_Node, bool]],
-    expanded_budget: list[int],
     errors: _Diagnostics,
     *,
     wave: int,
@@ -1900,7 +2060,7 @@ def _validate_wavespawn_block(
     _validate_structure_keys(
         node.value,
         context="WaveSpawn",
-        scalar_single=WAVESPAWN_SCALAR_SINGLE,
+        scalar_single={**WAVESPAWN_SCALAR_SINGLE, **_WARNING_SOUNDS} if errors.compatibility else WAVESPAWN_SCALAR_SINGLE,
         scalar_multi=WAVESPAWN_SCALAR_MULTI,
         block_single=WAVESPAWN_BLOCK_SINGLE,
         block_multi=WAVESPAWN_BLOCK_MULTI,
@@ -1928,18 +2088,6 @@ def _validate_wavespawn_block(
     max_squad_size = 0
     where_count = 0
 
-    def check_expanded_budget(nodes_to_add: list[_Node], err_line: int) -> bool:
-        expanded_budget[0] += _count_nodes(nodes_to_add)
-        if expanded_budget[0] > MAX_EXPANDED_NODES:
-            errors.add(
-                err_line,
-                "expansion_budget_exceeded",
-                f"Popfile exceeds the post-expansion limit of {MAX_EXPANDED_NODES} nodes.",
-                wave=wave,
-            )
-            return False
-        return True
-
     def validate_one_tfbot(bot_node: _Node) -> _Node | None:
         assert isinstance(bot_node.value, list)
         canon_local = _validate_tfbot_fields(
@@ -1958,7 +2106,7 @@ def _validate_wavespawn_block(
             line=bot_node.line,
             wave=wave,
         )
-        if not check_expanded_budget(expanded, bot_node.line):
+        if not errors.check_expansion(expanded, bot_node.line, wave):
             return None
         _validate_tfbot_fields(
             expanded,
@@ -2016,6 +2164,24 @@ def _validate_wavespawn_block(
                 field="Squad",
             )
         return _Node("Squad", sq_out, sq_node.line), bot_count
+
+    fields = {n.key.lower(): n for n in node.value if not n.is_block}
+    unlimited = "support" in fields and fields["support"].value == "1"
+    finite_tank = False
+    if errors.compatibility:
+        spawners = [n for n in node.value if n.is_block and n.key.lower() in WAVESPAWN_BLOCK_MULTI]
+        if unlimited and len(spawners) == 1 and _single_robot_spawner(spawners[0]):
+            _fit_support_budget(fields, errors, wave)
+        if len(spawners) == 1 and spawners[0].key.lower() == "squad":
+            squad = spawners[0]
+            if (len(squad.value) == 1 and squad.value[0].is_block and squad.value[0].key.lower() == "tank"
+                    and not any(n.key.lower() == "support" for n in node.value)):
+                # Process the member as a real tank, including map I/O,
+                # route checks and the wave's full concurrency budget.
+                node.value[node.value.index(squad)] = squad.value[0]
+                errors.repair(squad, "tank_squad_unwrapped",
+                              "Replaced a single-tank Squad with its Tank. Spawn timing may change.", wave)
+        finite_tank = "support" not in fields and any(n.key.lower() == "tank" for n in node.value)
 
     for child in node.value:
         kl = child.key.lower()
@@ -2085,7 +2251,7 @@ def _validate_wavespawn_block(
 
         val = str(child.value)
         if kl == "name":
-            if not _SAFE_IDENT_RE.fullmatch(val):
+            if not _GROUP_NAME_RE.fullmatch(val):
                 errors.add(
                     child.line,
                     "invalid_name",
@@ -2096,33 +2262,41 @@ def _validate_wavespawn_block(
                 continue
             name = val
             out.append(_Node("Name", val, child.line))
-        elif kl == "waitforalldead":
-            if not _SAFE_IDENT_RE.fullmatch(val):
-                errors.add(child.line, "invalid_name", f"Invalid WaitForAllDead target {val!r}.", wave=wave, field="WaitForAllDead")
-                continue
-            wait_dead = val
-            out.append(_Node("WaitForAllDead", val, child.line))
-        elif kl == "waitforallspawned":
-            if not _SAFE_IDENT_RE.fullmatch(val):
-                errors.add(child.line, "invalid_name", f"Invalid WaitForAllSpawned target {val!r}.", wave=wave, field="WaitForAllSpawned")
+        elif kl in ("waitforalldead", "waitforallspawned"):
+            field_name = WAVESPAWN_SCALAR_SINGLE[kl]
+            if not _GROUP_NAME_RE.fullmatch(val):
+                errors.add(child.line, "invalid_name", f"Invalid {field_name} target {val!r}.", wave=wave, field=field_name)
                 continue
             # TF2 waits only for matching groups in the current wave. Never
             # guess a replacement or include a missing edge in overlap checks.
             if errors.compatibility and val.lower() not in wave_spawn_names:
                 errors.warn(
                     child.line, "unmatched_wait_removed",
-                    f"Removed WaitForAllSpawned {val!r}. No group in this wave has that name.",
-                    field="WaitForAllSpawned", wave=wave, requires_confirmation=True,
+                    f"Removed {field_name} {val!r}. No group in this wave has that name. Groups may overlap.",
+                    field=field_name, wave=wave, requires_confirmation=True,
                 )
                 continue
-            wait_spawned = val
-            out.append(_Node("WaitForAllSpawned", val, child.line))
+            if kl == "waitforalldead":
+                wait_dead = val
+            else:
+                wait_spawned = val
+            out.append(_Node(field_name, val, child.line))
+        elif kl in _WARNING_SOUNDS and errors.compatibility:
+            if not _SAFE_SOUND_RE.fullmatch(val) or ".." in val or val.startswith("/"):
+                errors.add(child.line, "invalid_sound", "Invalid WaveSpawn warning sound.", wave=wave, field=child.key)
+            else:
+                errors.repair(child, "warning_sound_removed", f"Omitted {child.key} {val!r}.", wave)
         elif kl == "totalcount":
             n = _parse_int(val, child.line, "TotalCount", 1, MAX_TOTAL_COUNT_PER_WAVESPAWN, errors, wave=wave)
             if n is not None:
                 total_count = n
                 out.append(_Node("TotalCount", str(n), child.line))
         elif kl == "maxactive":
+            if errors.compatibility and "support" not in fields and _INT_RE.fullmatch(val):
+                maximum = MAX_LIVE_TANKS if finite_tank else MAX_INVADERS
+                if maximum < int(val) <= 128:
+                    val = str(maximum)
+                    errors.replace(child, val, "active_limit_adjusted", wave)
             n = _parse_int(val, child.line, "MaxActive", 1, MAX_INVADERS, errors, wave=wave)
             if n is not None:
                 max_active = n
@@ -2133,17 +2307,25 @@ def _validate_wavespawn_block(
                 spawn_count = n
                 out.append(_Node("SpawnCount", str(n), child.line))
         elif kl == "totalcurrency":
+            if errors.compatibility and _INT_RE.fullmatch(val) and MAX_CURRENCY < int(val) <= 1_000_000:
+                val = str(MAX_CURRENCY)
+                errors.replace(child, val, "currency_adjusted", wave)
             n = _parse_int(val, child.line, "TotalCurrency", 0, MAX_CURRENCY, errors, wave=wave)
             if n is not None:
                 total_currency = n
                 out.append(_Node("TotalCurrency", str(n), child.line))
         elif kl == "waitbeforestarting":
-            f = _parse_float(val, child.line, "WaitBeforeStarting", 0.0, MAX_WAIT_SECONDS, errors, wave=wave)
+            if errors.compatibility and val.endswith("s") and _NUMBER_RE.fullmatch(val[:-1]):
+                val = val[:-1]
+                errors.replace(child, val, "seconds_normalized", wave)
+            f = _parse_float(val, child.line, "WaitBeforeStarting", 0.0,
+                             MAX_SUPPORT_SECONDS if unlimited else MAX_START_DELAY, errors, wave=wave)
             if f is not None:
                 wait_before = f
                 out.append(_Node("WaitBeforeStarting", _format_float(f), child.line))
         elif kl == "waitbetweenspawns":
-            f = _parse_float(val, child.line, "WaitBetweenSpawns", 0.0, MAX_WAIT_SECONDS, errors, wave=wave)
+            f = _parse_float(val, child.line, "WaitBetweenSpawns", 0.0,
+                             MAX_SUPPORT_SECONDS if unlimited else MAX_WAIT_SECONDS, errors, wave=wave)
             if f is not None:
                 wait_between = f
                 wait_between_idx = len(out)
@@ -2220,7 +2402,7 @@ def _validate_wavespawn_block(
             wave=wave,
             field="Where",
         )
-    if total_count is None:
+    if total_count is None and not any(n.key.lower() == "totalcount" for n in node.value):
         errors.add(
             node.line,
             "missing_total_count",
@@ -2228,9 +2410,7 @@ def _validate_wavespawn_block(
             wave=wave,
             field="TotalCount",
         )
-        eff_total = 0
-    else:
-        eff_total = total_count
+    eff_total = total_count or 0
     eff_spawn = spawn_count if spawn_count is not None else 1
 
     if has_tank:
@@ -2259,6 +2439,28 @@ def _validate_wavespawn_block(
                 field="MaxActive",
             )
 
+    if (errors.compatibility and has_bot and not has_tank and max_active is not None
+            and spawn_count is not None and len(spawner_nodes) == 1
+            and not any(child.key.lower() == "support" for child in node.value)):
+        if (max_squad_size == 0 and spawn_count > max_active
+                and eff_total % max_active == 0):
+            errors.replace(next(n for n in out if n.key == "SpawnCount"), str(max_active),
+                           "batch_size_reduced", wave)
+            spawn_count = eff_spawn = max_active
+        elif (spawner_nodes[0].key == "Squad" and 1 < spawn_count < max_squad_size <= MAX_INVADERS
+              and eff_total >= spawn_count and eff_total % spawn_count == 0):
+            # A fixed Squad always creates its entire roster. Match the batch
+            # and round to whole squads without adding another full batch.
+            size = max_squad_size
+            rounded = max(size, eff_total // size * size)
+            for entry in out:
+                adjusted = {"SpawnCount": size, "TotalCount": rounded,
+                            "MaxActive": max(max_active, size)}.get(entry.key)
+                if adjusted is not None and str(adjusted) != entry.value:
+                    errors.replace(entry, str(adjusted), "squad_count_adjusted", wave)
+            spawn_count = eff_spawn = size
+            max_active = max(max_active, size)
+            eff_total = rounded
     if max_active is not None and spawn_count is not None and spawn_count > max_active:
         errors.add(
             node.line,
@@ -2305,8 +2507,33 @@ def _validate_wavespawn_block(
                 field="MaxActive",
             )
 
+    if has_bot and eff_total > MAX_UNPACED_COUNT:
+        # Leave headroom under the plugin's aggregate limit of 80 spawns
+        # per 10 seconds. Other groups can be active at the same time.
+        interval = math.ceil(max(eff_spawn, max_squad_size) / 6)
+        if max_active is None or (wait_between_idx is not None and wait_after_death_idx is not None):
+            errors.add(node.line, "large_group_limits",
+                       "Large groups require MaxActive and at most one spawn interval.", wave=wave)
+        elif max(wait_between, wait_after_death) < interval:
+            if not errors.compatibility:
+                errors.add(node.line, "large_group_interval",
+                           f"This group requires a spawn interval of at least {interval} seconds.", wave=wave)
+            elif wait_after_death_idx is not None:
+                errors.replace(out[wait_after_death_idx], str(interval), "robot_pacing_adjusted", wave)
+                wait_after_death = interval
+            else:
+                if wait_between_idx is None:
+                    out.append(_Node("WaitBetweenSpawns", str(interval), node.line))
+                    errors.repair(node, "robot_pacing_adjusted",
+                                  f"Added a {interval} second interval between robot batches.", wave)
+                else:
+                    errors.replace(out[wait_between_idx], str(interval), "robot_pacing_adjusted", wave)
+                wait_between = interval
+
     if support_mode == "1" and wait_between < MIN_SUPPORT_WAIT_SECONDS and wait_after_death < MIN_SUPPORT_WAIT_SECONDS:
-        if not has_tank and max_active is not None:
+        if errors.compatibility and not has_tank and max_active is not None:
+            errors.repair(node, "support_wait_adjusted",
+                          f"Set the support spawn interval to {MIN_SUPPORT_WAIT_SECONDS:g} second.", wave)
             min_wait_str = _format_float(MIN_SUPPORT_WAIT_SECONDS)
             if wait_between_idx is not None:
                 out[wait_between_idx] = _Node("WaitBetweenSpawns", min_wait_str, out[wait_between_idx].line)
@@ -2423,15 +2650,10 @@ def _validate_wave_dependencies(
             dfs(name_low)
 
 
-def _check_live_tank_bound(
-    infos: list[_WaveSpawnInfo],
-    errors: _Diagnostics,
-    *,
-    wave: int,
-) -> None:
+def _exceeds_live_tanks(infos: list[_WaveSpawnInfo]) -> bool:
     tanks = [i for i in infos if i.is_tank]
     if not tanks:
-        return
+        return False
     by_name: dict[str, list[_WaveSpawnInfo]] = {}
     for info in infos:
         if info.name:
@@ -2495,9 +2717,73 @@ def _check_live_tank_bound(
     else:
         best = sum(caps)
 
-    if best > MAX_LIVE_TANKS:
+    return best > MAX_LIVE_TANKS
+
+
+def _pace_tanks(
+    infos: list[_WaveSpawnInfo], wave_out: list[_Node], errors: _Diagnostics, wave: int,
+) -> None:
+    """Reduce concurrent finite, single-tank batches without deleting tanks."""
+    spawns = [n for n in wave_out if n.key == "WaveSpawn"]
+    groups = [(i, n) for i, n in zip(infos, spawns, strict=True) if i.is_tank]
+    if any(i.support_mode != "0" or i.spawn_count != 1 for i, _ in groups):
+        return
+    if len(groups) <= MAX_LIVE_TANKS:
+        # Give every group a slot. Distribute the rest without exceeding its
+        # original capacity. Assume all groups can be alive together.
+        caps = [min(i.max_active or MAX_LIVE_TANKS, i.total_count) for i, _ in groups]
+        while sum(caps) > MAX_LIVE_TANKS:
+            caps[caps.index(max(caps))] -= 1
+        for (info, spawn), cap in zip(groups, caps, strict=True):
+            if cap >= min(info.max_active or info.total_count, info.total_count):
+                continue
+            limit = next((n for n in spawn.value if n.key == "MaxActive"), None)
+            if limit:
+                errors.replace(limit, str(cap), "tank_pacing_adjusted", wave)
+            else:
+                spawn.value.insert(0, _Node("MaxActive", str(cap), spawn.line))
+                errors.repair(spawn, "tank_pacing_adjusted",
+                              f"Limited this group to {cap} live tanks. Later tanks may be delayed.", wave)
+            info.max_active = cap
+        return
+
+    # Stagger one-shot groups with a common prerequisite. Never rename a
+    # group targeted by another spawn or replace an existing dependency.
+    referenced = {ref.lower() for info in infos
+                  for ref in (info.wait_for_all_dead, info.wait_for_all_spawned) if ref}
+    if (any(i.total_count != 1 or i.wait_for_all_dead or (i.name and i.name.lower() in referenced)
+            for i, _ in groups)
+            or len({i.wait_for_all_spawned for i, _ in groups}) != 1):
+        return
+    existing = {i.name.lower() for i in infos if i.name}
+    names = [f"SummonTank_{i + 1}" for i in range(len(groups) - MAX_LIVE_TANKS)]
+    if any(name.lower() in existing for name in names):
+        return
+    for index, name in enumerate(names):
+        previous, first = groups[index]
+        later, second = groups[index + MAX_LIVE_TANKS]
+        previous.name = later.wait_for_all_dead = name
+        label = next((n for n in first.value if n.key == "Name"), None)
+        if label:
+            errors.replace(label, name, "tank_group_named", wave)
+        else:
+            first.value.insert(0, _Node("Name", name, first.line))
+        second.value.insert(0, _Node("WaitForAllDead", name, second.line))
+        errors.repair(second, "tank_pacing_adjusted",
+                      f"Delayed this tank until the tank on line {first.line} dies.", wave)
+
+
+def _check_live_tank_bound(
+    infos: list[_WaveSpawnInfo], wave_out: list[_Node], errors: _Diagnostics, *, wave: int,
+) -> None:
+    if not _exceeds_live_tanks(infos):
+        return
+    if errors.compatibility and not errors:
+        _pace_tanks(infos, wave_out, errors, wave)
+        _validate_wave_dependencies(infos, errors, wave=wave)
+    if _exceeds_live_tanks(infos):
         errors.add(
-            tanks[0].line,
+            next(i.line for i in infos if i.is_tank),
             "live_tank_limit_exceeded",
             (
                 f"Wave {wave} may exceed the limit of {MAX_LIVE_TANKS} concurrent tanks. "
@@ -2513,7 +2799,6 @@ def _validate_mission_block(
     catalog: _Catalog,
     map_profile: _MapProfile,
     all_templates: dict[str, tuple[_Node, bool]],
-    expanded_budget: list[int],
     errors: _Diagnostics,
     *,
     wave_count: int,
@@ -2553,13 +2838,7 @@ def _validate_mission_block(
                 line=child.line,
                 wave=None,
             )
-            expanded_budget[0] += _count_nodes(expanded)
-            if expanded_budget[0] > MAX_EXPANDED_NODES:
-                errors.add(
-                    child.line,
-                    "expansion_budget_exceeded",
-                    f"Popfile exceeds the post-expansion limit of {MAX_EXPANDED_NODES} nodes.",
-                )
+            if not errors.check_expansion(expanded, child.line):
                 return None
             _validate_tfbot_fields(
                 expanded,
@@ -2590,6 +2869,9 @@ def _validate_mission_block(
             if f is not None:
                 out.append(_Node("InitialCooldown", _format_float(f), child.line))
         elif kl == "cooldowntime":
+            if errors.compatibility and _NUMBER_RE.fullmatch(val) and 1 <= float(val) < 5:
+                val = "5"
+                errors.replace(child, val, "mission_cooldown_adjusted", None)
             f = _parse_float(val, child.line, "CooldownTime", 5.0, MAX_MISSION_COOLDOWN_SECONDS, errors)
             if f is not None:
                 out.append(_Node("CooldownTime", _format_float(f), child.line))
@@ -2611,6 +2893,11 @@ def _validate_mission_block(
         elif kl == "where":
             has_where = True
             canon_spawn = map_profile.spawns_map.get(val.lower())
+            if (not canon_spawn and errors.compatibility and val.lower() == "spawnbot_mission_sentry_buster"
+                    and map_profile.map_name == "mvm_mannworks"):
+                canon_spawn = map_profile.spawns_map.get("spawnbot")
+                if canon_spawn:
+                    errors.replace(child, canon_spawn, "mission_spawn_replaced", None)
             if canon_spawn is None:
                 errors.add(
                     child.line,
@@ -2622,6 +2909,13 @@ def _validate_mission_block(
             out.append(_Node("Where", canon_spawn, child.line))
     if not has_obj:
         errors.add(node.line, "missing_objective", "Mission block requires Objective.", field="Objective")
+    if not has_where and errors.compatibility:
+        objective = next((n.value for n in out if n.key == "Objective"), None)
+        proposed = {"Spy": "spawnbot_mission_spy", "Sniper": "spawnbot_mission_sniper"}.get(objective)
+        if proposed and proposed in map_profile.spawns_map:
+            out.insert(0, _Node("Where", map_profile.spawns_map[proposed], node.line))
+            errors.repair(node, "mission_spawn_added", f"Selected the map's {objective} spawn {proposed!r}.", None)
+            has_where = True
     if not has_where:
         errors.add(node.line, "missing_where", "Mission block requires at least one Where spawn.", field="Where")
     if not has_bot:
@@ -2682,9 +2976,81 @@ def _serialize_canonical(bases: list[str], root: _Node) -> str:
     return "\n".join(out) + "\n"
 
 
-def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult:
+def _import_templates(
+    root: _Node,
+    bases: list[tuple[str, int]],
+    library: tuple[str, bytes],
+    errors: _Diagnostics,
+) -> None:
+    """Resolve a single explicit companion in memory. Never open an uploaded name."""
+    name, raw = library
+    reference = next((b for b in bases if b[0] == name.lower()), None)
+    if reference is None:
+        errors.add(1, "unused_library", f"The mission does not reference {name!r}.", field="#base")
+        return
+    bases.remove(reference)
+    text = _check_text_hygiene(raw, errors)
+    if text is None:
+        return
+    _, roots = _parse_tokens(_tokenize(text, errors), errors, allow_base=False)
+    if (len(roots) != 1 or roots[0].key.lower() not in ("waveschedule", "population")
+            or len(roots[0].value) != 1 or roots[0].value[0].key.lower() != "templates"
+            or not roots[0].value[0].is_block):
+        errors.add(1, "invalid_library", "A template file must contain only WaveSchedule { Templates { … } }.")
+        return
+    if _count_nodes([root, *roots]) > MAX_PARSED_NODES:
+        errors.add(1, "too_many_nodes", "Mission and template file exceed the combined node limit.")
+        return
+    templates = roots[0].value[0]
+    local = next((n for n in root.value if n.is_block and n.key.lower() == "templates"), None)
+    if len(templates.value) + (len(local.value) if local else 0) > MAX_TEMPLATES:
+        errors.add(templates.line, "too_many_templates", "Too many templates across both files.")
+        return
+    reserved = {key for base, _ in bases for key in _load_trusted_bases()[base]}
+    if local:
+        reserved.update(n.key.lower() for n in local.value)
+    definitions = {}
+    for node in templates.value:
+        key = node.key.lower()
+        if not node.is_block or not _SAFE_TEMPLATE_NAME_RE.fullmatch(node.key):
+            errors.add(node.line, "invalid_template_name", f"Invalid template in {name}: {node.key!r}.")
+            return
+        if key in reserved or key in definitions:
+            errors.add(node.line, "duplicate_template", f"Template {node.key!r} in {name} conflicts with another definition.")
+            return
+        definitions[key] = node
+
+    # Copy only reachable definitions. They receive the same untrusted schema,
+    # inheritance, cycle and expansion checks as the mission's own templates.
+    pending = [root]
+    needed: set[str] = set()
+    while pending:
+        node = pending.pop()
+        if node.is_block:
+            pending.extend(node.value)
+        elif node.key.lower() == "template":
+            key = node.value.lower()
+            if key in definitions and key not in needed:
+                needed.add(key)
+                pending.append(definitions[key])
+    if not needed:
+        errors.add(reference[1], "unused_library", f"No templates from {name!r} are referenced.", field="#base")
+        return
+    imported = [node for key, node in definitions.items() if key in needed]
+    if local:
+        local.value.extend(imported)
+    else:
+        root.value.insert(0, _Node("Templates", imported, templates.line))
+    errors.warn(reference[1], "templates_imported",
+                f"Imported {len(imported)} templates from {name}. Template line numbers refer to their source file.",
+                field="#base", requires_confirmation=True)
+
+
+def validate_popfile(
+    raw_bytes: bytes, map_name: str, *, library: tuple[str, bytes] | None = None,
+) -> PopfileValidationResult:
     """Validate an uploaded raw .pop file against a target official MvM map."""
-    result = _validate_popfile(raw_bytes, map_name, compatibility=True)
+    result = _validate_popfile(raw_bytes, map_name, compatibility=True, library=library)
     if not result.ok:
         return result
 
@@ -2704,7 +3070,7 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
 
 
 def _validate_popfile(
-    raw_bytes: bytes, map_name: str, *, compatibility: bool
+    raw_bytes: bytes, map_name: str, *, compatibility: bool, library: tuple[str, bytes] | None = None,
 ) -> PopfileValidationResult:
     errors = _Diagnostics(compatibility=compatibility)
     profiles = _load_map_profiles()
@@ -2719,13 +3085,27 @@ def _validate_popfile(
         )
         return PopfileValidationResult(ok=False, errors=errors.items)
 
+    if library is not None:
+        name, raw = library
+        if not compatibility or not _LIBRARY_NAME.fullmatch(name) or name.lower() in ALLOWED_BASES_SET:
+            errors.add(1, "invalid_library_name", "Supply a non-stock .pop filename without a path.", field="#base")
+        if len(raw_bytes) + len(raw) > MAX_UPLOAD_BYTES:
+            errors.add(1, "file_too_large", "Mission and template file exceed the combined upload limit.")
+        if errors:
+            return PopfileValidationResult(ok=False, errors=errors.items)
     text = _check_text_hygiene(raw_bytes, errors)
     if text is None:
         return PopfileValidationResult(ok=False, errors=errors.items)
 
     try:
         tokens = _tokenize(text, errors, allow_internal=False)
-        bases_with_lines, roots = _parse_tokens(tokens, errors, allow_base=True)
+        bases_with_lines, roots = _parse_tokens(
+            tokens, errors, library_name=library[0].lower() if library else None,
+        )
+        if library and len(roots) == 1:
+            _import_templates(roots[0], bases_with_lines, library, errors)
+            if errors:
+                return PopfileValidationResult(ok=False, errors=errors.items)
     except _ParseAbort:
         return PopfileValidationResult(ok=False, errors=errors.items)
 
@@ -2798,6 +3178,9 @@ def _validate_popfile(
                 starting_currency = n
                 ws_out_header.append(_Node("StartingCurrency", str(n), child.line))
         elif kl == "respawnwavetime":
+            if compatibility and val == "-1":
+                errors.repair(child, "respawn_default", "Used the map's default respawn time.", None)
+                continue
             f = _parse_float(val, child.line, "RespawnWaveTime", 0.0, MAX_RESPAWN_WAVE_TIME, errors)
             if f is not None:
                 ws_out_header.append(_Node("RespawnWaveTime", _format_float(f), child.line))
@@ -2909,6 +3292,12 @@ def _validate_popfile(
                 continue
             seen_in_file[tlow] = tnode.line
             all_templates[tlow] = (tnode, False)
+        # Normalize all source definitions before a forward reference can
+        # expand one. Never mutate the cached stock definitions.
+        if compatibility:
+            for tnode in in_file_templates_node.value:
+                if tnode.is_block:
+                    prepare_bot(tnode.value, catalog, errors, None)
         # Validate each in-file template both raw and expanded
         for tnode in in_file_templates_node.value:
             if not tnode.is_block or not _SAFE_TEMPLATE_NAME_RE.fullmatch(tnode.key):
@@ -2931,6 +3320,8 @@ def _validate_popfile(
                 wave=None,
                 stack=(tnode.key.lower(),),
             )
+            if not errors.check_expansion(expanded_body, tnode.line):
+                return PopfileValidationResult(ok=False, errors=errors.items, warnings=errors.warnings)
             _validate_tfbot_fields(
                 expanded_body,
                 catalog,
@@ -2942,7 +3333,6 @@ def _validate_popfile(
             tmpl_out_list.append(_Node(tnode.key, canon_body, tnode.line))
         canon_templates_node = _Node("Templates", tmpl_out_list, in_file_templates_node.line)
 
-    expanded_budget = [0]
     wave_count = len(wave_nodes)
 
     # Validate Missions
@@ -2953,7 +3343,6 @@ def _validate_popfile(
             catalog,
             map_profile,
             all_templates,
-            expanded_budget,
             errors,
             wave_count=wave_count,
         )
@@ -3023,7 +3412,6 @@ def _validate_popfile(
                         catalog,
                         map_profile,
                         all_templates,
-                        expanded_budget,
                         errors,
                         wave=w_idx,
                         wave_spawn_names=wave_spawn_names,
@@ -3050,6 +3438,9 @@ def _validate_popfile(
                     continue
                 wave_out.append(_Node("Checkpoint", low, child.line))
             elif kl == "sound":
+                if compatibility and val.lower() == "halloween_boss_summoned_fx":
+                    errors.repair(child, "warning_sound_removed", f"Omitted unsupported Wave Sound {val!r}.", w_idx)
+                    continue
                 if val.lower() not in ALLOWED_SOUNDS or not _SAFE_SOUND_RE.fullmatch(val):
                     errors.add(
                         child.line,
@@ -3104,7 +3495,7 @@ def _validate_popfile(
             )
         total_currency += wave_currency
         _validate_wave_dependencies(ws_infos, errors, wave=w_idx)
-        _check_live_tank_bound(ws_infos, errors, wave=w_idx)
+        _check_live_tank_bound(ws_infos, wave_out, errors, wave=w_idx)
         canon_waves.append(_Node("Wave", wave_out, wnode.line))
 
     if errors:

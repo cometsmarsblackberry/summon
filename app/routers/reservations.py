@@ -1150,7 +1150,7 @@ async def get_mvm_mission_status(
     }
 
 
-async def _read_mvm_upload(request: Request) -> tuple[str, bytes]:
+async def _read_mvm_upload(request: Request) -> tuple[str, bytes, tuple[str, bytes] | None]:
     # FastAPI's File dependency would parse and spool the entire form before
     # authentication. Bound the raw body first, including chunked requests.
     body_limit = MAX_UPLOAD_BYTES + 8192  # Multipart headers and boundaries.
@@ -1179,18 +1179,24 @@ async def _read_mvm_upload(request: Request) -> tuple[str, bytes]:
 
     try:
         form = await MultiPartParser(
-            request.headers, bounded_body(), max_files=1, max_fields=0
+            request.headers, bounded_body(), max_files=2, max_fields=0
         ).parse()
     except (MultiPartException, ValueError):
         raise HTTPException(400, "Invalid multipart mission upload.") from None
     try:
+        if len(form.multi_items()) != len(form) or set(form) - {"file", "templates"}:
+            raise HTTPException(400, "Expected one mission and at most one template file.")
         file = form.get("file")
         if not isinstance(file, UploadFile):
             raise HTTPException(422, "A mission file is required.")
         raw = await file.read(MAX_UPLOAD_BYTES + 1)
-        if len(raw) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, f"Popfile exceeds the {MAX_UPLOAD_BYTES} byte upload limit.")
-        return (file.filename or "").strip(), raw
+        companion = form.get("templates")
+        library = None
+        if isinstance(companion, UploadFile):
+            library = (companion.filename or "", await companion.read(MAX_UPLOAD_BYTES + 1))
+        if len(raw) + (len(library[1]) if library else 0) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"Combined popfiles exceed the {MAX_UPLOAD_BYTES} byte upload limit.")
+        return (file.filename or "").strip(), raw, library
     finally:
         await form.close()
 
@@ -1207,7 +1213,11 @@ async def _read_mvm_upload(request: Request) -> tuple[str, bytes]:
                     "schema": {
                         "type": "object",
                         "required": ["file"],
-                        "properties": {"file": {"type": "string", "format": "binary"}},
+                        "properties": {
+                            "file": {"type": "string", "format": "binary"},
+                            "templates": {"type": "string", "format": "binary",
+                                          "description": "Optional .pop template file referenced by #base"},
+                        },
                     }
                 }
             },
@@ -1243,7 +1253,7 @@ async def upload_mvm_mission(
             detail=f"Custom MvM missions are not enabled for map '{real_map}'.",
         )
 
-    filename, raw_bytes = await _read_mvm_upload(request)
+    filename, raw_bytes, library = await _read_mvm_upload(request)
     if not filename.lower().endswith(".pop"):
         return JSONResponse(
             status_code=422,
@@ -1262,7 +1272,7 @@ async def upload_mvm_mission(
             },
         )
 
-    validation = validate_popfile(raw_bytes, real_map)
+    validation = validate_popfile(raw_bytes, real_map, library=library)
     warnings = [warning.to_dict() for warning in validation.warnings]
     if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
         return JSONResponse(

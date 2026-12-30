@@ -138,6 +138,30 @@ class MvMPluginTests(unittest.TestCase):
         )
         self.assertEqual(bool(files.strip()), active)
 
+    def test_repaired_mission_loads_without_the_companion_file(self):
+        from app.services.mvm_popfile import validate_popfile
+
+        mission = b"""#base custom_robots.pop
+        WaveSchedule {
+            Wave {
+                WaveSpawn { Where spawnbot TotalCount 4 TFBot { Template Runner } }
+                WaveSpawn { TotalCount 5 WaitBeforeStarting 10s Squad { Tank { Health 10000 } } }
+            }
+        }"""
+        library = b"WaveSchedule { Templates { Runner { Class Scout ClassIcon custom_runner } } }"
+        result = validate_popfile(mission, "mvm_decoy", library=("custom_robots.pop", library))
+        self.assertTrue(result.ok, result.errors)
+        self.pop = result.canonical_bytes
+        self.assertNotIn(b"#base", self.pop)
+        self.assertIn(b'MaxActive "4"', self.pop)
+        (self.dir / "mission.pop").write_bytes(self.pop)
+        self.command(1, "load")
+        self.wait_for(1, "active")
+        self.check_guard(True)
+        self.command(2, "restore")
+        self.wait_for(2, "stock")
+        self.check_guard(False)
+
     def test_restore_and_in_game_mission_switch(self):
         self.command(1, "load")
         self.wait_for(1, "active")

@@ -243,6 +243,7 @@
         "progress_restarting": "Nire-restart ang TF2 server...",
         "mvm_title": "Custom MvM mission",
         "mvm_hint": "Upload a vanilla .pop mission (UTF-8, up to 256 KiB) for the current official MvM map. Loading or replacing resets wave progress.",
+        "mvm_templates": "Opsyonal na #base template file (.pop, 256 KiB sa kabuuan)",
         "mvm_upload": "Upload & validate",
         "mvm_uploading": "Validating...",
         "mvm_load": "Load mission",

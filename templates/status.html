@@ -1708,6 +1708,7 @@
 
                 onFileChange(event) {
                     this.mvmFile = event.target.files?.[0] || null;
+                    this.$refs.mvmTemplates.value = '';
                     this.mvmErrors = [];
                     this.mvmError = '';
                     this.mvmMessage = '';
@@ -1742,6 +1743,8 @@
                     try {
                         const form = new FormData();
                         form.append('file', this.mvmFile);
+                        const library = this.$refs.mvmTemplates.files?.[0];
+                        if (library) form.append('templates', library);
                         const resp = await fetch('/api/reservations/{{ reservation.id }}/mvm-mission/upload', {
                             method: 'POST',
                             headers: { 'X-Requested-With': 'Summon' },
@@ -1752,6 +1755,7 @@
                             this.mvmRevisions = [data.revision];
                             this.mvmMessage = `${data.revision.display_label} (${data.revision.wave_count}w, ${data.revision.size_bytes} B)`;
                             this.mvmFile = null;
+                            this.$refs.mvmTemplates.value = '';
                             if (this.$refs.mvmFileInput) this.$refs.mvmFileInput.value = '';
                             await this.fetchMvM();
                         } else if (resp.status === 422 && Array.isArray(data.errors)) {
@@ -1820,8 +1824,13 @@
                 <p x-show="mvmMessage" x-cloak class="rounded border border-green-200 bg-green-50 px-3 py-2 text-xs text-green-700" x-text="mvmMessage"></p>
 
                 <div class="flex flex-wrap items-center gap-2">
-                    <input type="file" x-ref="mvmFileInput" accept=".pop,text/plain" @change="onFileChange($event)"
+                    <input type="file" x-ref="mvmFileInput" accept=".pop,text/plain" @change="onFileChange($event)" :disabled="mvmUploading"
                         class="text-xs text-slate-600 file:mr-2 file:rounded file:border file:border-slate-200 file:bg-white file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-50">
+                    <label class="flex flex-col gap-1 text-xs text-slate-600" x-show="mvmFile" x-cloak>
+                        {{ _('status.mvm_templates') }}
+                        <input type="file" x-ref="mvmTemplates" accept=".pop,text/plain" :disabled="mvmUploading"
+                            class="text-xs file:mr-2 file:rounded file:border file:border-slate-200 file:bg-white file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-50">
+                    </label>
                     <button type="button" @click="uploadPopfile()" :disabled="!mvmFile || mvmUploading || !mvmEligible"
                         class="rounded border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-800 transition-colors hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-50">
                         <span x-show="!mvmUploading">{{ _('status.mvm_upload') }}</span>

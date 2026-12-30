@@ -10,6 +10,7 @@ from app.services.mvm_popfile import (
     MAX_SENTRY_BUSTER_KILLS,
     MAX_UPLOAD_BYTES,
     MAX_WARNINGS,
+    _validate_popfile,
     approved_mvm_maps,
     validate_popfile,
 )
@@ -79,6 +80,18 @@ WaveSchedule
 
 
 class MvMPopfileValidatorTests(unittest.TestCase):
+    def assert_repair(self, raw, warning, strict_error, *, map_name="mvm_decoy"):
+        strict = _validate_popfile(raw, map_name, compatibility=False)
+        self.assertIn(strict_error, [e.code for e in strict.errors], strict)
+        repaired = validate_popfile(raw, map_name)
+        self.assertTrue(repaired.ok, repaired.errors)
+        self.assertIn(warning, [w.code for w in repaired.warnings if w.requires_confirmation])
+        clean = _validate_popfile(repaired.canonical_bytes, map_name, compatibility=False)
+        self.assertTrue(clean.ok, clean.errors)
+        self.assertEqual(clean.canonical_bytes, repaired.canonical_bytes)
+        self.assertFalse(clean.warnings)
+        return repaired.canonical_bytes
+
     def test_approved_maps_include_all_seven_official_maps(self):
         self.assertEqual(
             set(approved_mvm_maps()),
@@ -127,7 +140,7 @@ class MvMPopfileValidatorTests(unittest.TestCase):
             (raw.replace("Advanced 3", "Advanced 2"), "invalid_bool"),
             (raw.replace("Advanced 3", "Advanced 3 Advanced 0"), "duplicate_key"),
             (raw.replace("Action Trigger", "Action RunScriptCode"), "output_action_forbidden"),
-            (raw.replace("WaitBeforeStarting 0", "WaitBeforeStarting 10s"), "invalid_number"),
+            (raw.replace("WaitBeforeStarting 0", "WaitBeforeStarting 10sec"), "invalid_number"),
         ]:
             res = validate_popfile(bad.encode(), "mvm_decoy")
             self.assertIn(code, [e.code for e in res.errors])
@@ -152,7 +165,11 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         stock = validate_popfile(raw.replace("ICON", "Sniper_bow_multi").encode(), "mvm_decoy")
         self.assertTrue(stock.ok, stock.errors)
         self.assertFalse(stock.warnings)
-        for bad in ("other_giant", "scout_bat_giant_more", "../scout_bat_giant"):
+        for custom in ("other_giant", "scout_bat_giant_more"):
+            output = self.assert_repair(raw.replace("ICON", custom).encode(),
+                                        "class_icon_fallback", "unknown_class_icon")
+            self.assertNotIn(b"ClassIcon", output)
+        for bad in ("../scout_bat_giant", "folder/icon", "name.vmt", "x" * 65):
             rejected = validate_popfile(raw.replace("ICON", bad).encode(), "mvm_decoy")
             self.assertIn("unknown_class_icon", [e.code for e in rejected.errors])
 
@@ -191,14 +208,21 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         valid = validate_popfile(forward, "mvm_decoy")
         self.assertIn(b'WaitForAllSpawned "B"', valid.canonical_bytes)
         self.assertEqual(valid.warnings, [])
+        death = raw.replace(b"WaitForAllSpawned", b"WaitForAllDead")
+        output = self.assert_repair(death, "unmatched_wait_removed", "unresolved_wavespawn_dependency")
+        self.assertNotIn(b"WaitForAllDead", output)
+        valid = validate_popfile(death.replace(b"missing", b"B"), "mvm_decoy")
+        self.assertIn(b'WaitForAllDead "B"', valid.canonical_bytes)
+        self.assertEqual(valid.warnings, [])
         for bad, code in [
             (raw.replace(b"missing", b"a"), "wavespawn_cycle"),
             (raw.replace(b"missing", b"bad/name"), "invalid_name"),
-            (raw.replace(b"WaitForAllSpawned", b"WaitForAllDead"), "unresolved_wavespawn_dependency"),
+            (death.replace(b"missing", b"bad/name"), "invalid_name"),
+            (death.replace(b"missing", b"a"), "wavespawn_cycle"),
             (forward.replace(b"Name b", b"Name b Support 1 WaitBetweenSpawns 2"),
              "dependency_on_infinite_support"),
             (forward.replace(b"Name b", b"Name b WaitForAllSpawned a"), "wavespawn_cycle"),
-            (raw.replace(b"TotalCount 1", b"TotalCount 5").replace(
+            (raw.replace(b"TotalCount 1", b"TotalCount 6 SpawnCount 2").replace(
                 b"TFBot { Class Soldier }", b"Tank { StartingPathTrackNode boss_path_a1 }"
             ), "live_tank_limit_exceeded"),
         ]:
@@ -448,8 +472,8 @@ class MvMPopfileValidatorTests(unittest.TestCase):
             WaveSpawn { TotalCount 5 SpawnCount 1 WaitBetweenSpawns 1
                         Tank { Health 10000 Speed 75 StartingPathTrackNode boss_path_a1 } }
         } }"""
-        result = validate_popfile(mission, "mvm_decoy")
-        self.assertIn("live_tank_limit_exceeded", [e.code for e in result.errors])
+        output = self.assert_repair(mission, "tank_pacing_adjusted", "live_tank_limit_exceeded")
+        self.assertIn(b'MaxActive "4"', output)
         capped = validate_popfile(mission.replace(b"SpawnCount", b"MaxActive 4 SpawnCount"), "mvm_decoy")
         self.assertTrue(capped.ok, capped.errors)
         self.assertEqual(capped.summary.tank_count, 5)
@@ -462,8 +486,9 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         } }"""
         serialized = validate_popfile(mission, "mvm_decoy")
         self.assertTrue(serialized.ok, serialized.errors)
-        overlap = validate_popfile(mission.replace(b"WaitForAllDead", b"WaitForAllSpawned"), "mvm_decoy")
-        self.assertIn("live_tank_limit_exceeded", [e.code for e in overlap.errors])
+        output = self.assert_repair(mission.replace(b"WaitForAllDead", b"WaitForAllSpawned"),
+                                    "tank_pacing_adjusted", "live_tank_limit_exceeded")
+        self.assertEqual(output.count(b'MaxActive "2"'), 2)
 
     def test_unlimited_support_tanks_need_a_live_cap(self):
         mission = b"""WaveSchedule { Wave {
@@ -530,9 +555,11 @@ class MvMPopfileValidatorTests(unittest.TestCase):
             self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
 
         too_low = MINIMAL_DECOY_POP.replace("CooldownTime 30", "CooldownTime 4")
-        res_low = validate_popfile(too_low.encode("utf-8"), "mvm_decoy")
-        self.assertFalse(res_low.ok)
-        self.assertTrue(any(e.code == "out_of_range" and e.field == "CooldownTime" for e in res_low.errors), res_low.errors)
+        output = self.assert_repair(too_low.encode(), "mission_cooldown_adjusted", "out_of_range")
+        self.assertIn(b'CooldownTime "5"', output)
+        for bad in ("0", "-1", "nan", "0.1"):
+            raw = MINIMAL_DECOY_POP.replace("CooldownTime 30", f"CooldownTime {bad}")
+            self.assertFalse(validate_popfile(raw.encode(), "mvm_decoy").ok)
 
         too_high_val = str(int(MAX_MISSION_COOLDOWN_SECONDS) + 1)
         for key, orig in (("InitialCooldown", "InitialCooldown 20"), ("CooldownTime", "CooldownTime 30")):
@@ -561,6 +588,7 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         )
         self.assertTrue(r1.ok, r1.errors)
         self.assertIn(b'WaitBetweenSpawns "1"', r1.canonical_bytes)
+        self.assertIn("support_wait_adjusted", [w.code for w in r1.warnings if w.requires_confirmation])
         self.assertEqual(validate_popfile(r1.canonical_bytes, "mvm_decoy").canonical_bytes, r1.canonical_bytes)
 
         # Robot Support 1 with MaxActive and omitted wait keys -> inserts WaitBetweenSpawns "1"
@@ -717,7 +745,7 @@ class MvMPopfileValidatorTests(unittest.TestCase):
                 res2 = validate_popfile(res.canonical_bytes, m.group(1))
                 self.assertTrue(res2.ok, f"Round-trip failed for {name}: {res2.errors}")
                 self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
-        self.assertGreaterEqual(checked_pass, 27)
+        self.assertGreaterEqual(checked_pass, 30)
 
 
 if __name__ == "__main__":

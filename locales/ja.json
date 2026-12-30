@@ -243,6 +243,7 @@
         "progress_restarting": "TF2 サーバーを再起動しています...",
         "mvm_title": "Custom MvM mission",
         "mvm_hint": "Upload a vanilla .pop mission (UTF-8, up to 256 KiB) for the current official MvM map. Loading or replacing resets wave progress.",
+        "mvm_templates": "任意の #base テンプレートファイル（.pop、合計 256 KiB まで）",
         "mvm_upload": "Upload & validate",
         "mvm_uploading": "Validating...",
         "mvm_load": "Load mission",

@@ -163,6 +163,40 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
 
+    async def test_upload_with_companion_stores_one_self_contained_revision(self):
+        mission = b"""#base robots.pop
+        WaveSchedule { Wave {
+            WaveSpawn { Where spawnbot TotalCount 1 TFBot { Template Runner } }
+        } }"""
+        library = b"WaveSchedule { Templates { Runner { Class Scout ClassIcon custom_runner } } }"
+
+        def upload(name, contents):
+            return self.client.post(
+                self.path + "/upload", headers=self._csrf_headers(),
+                files={"file": ("mission.pop", mission), "templates": (name, contents)},
+            )
+
+        self.assertEqual(upload("other.pop", library).status_code, 422)
+        self.assertEqual(upload("robots.pop", library.ljust(MAX_UPLOAD_BYTES)).status_code, 413)
+        self.assertEqual(upload("robots.pop", b"#include other.pop\n" + library).status_code, 422)
+        for field in ("file", "other"):
+            duplicate = self.client.post(
+                self.path + "/upload", headers=self._csrf_headers(),
+                files=[("file", ("mission.pop", mission)), (field, ("robots.pop", library))],
+            )
+            self.assertEqual(duplicate.status_code, 400)
+        self.assertFalse(self.missions_dir.exists())
+        response = upload("Robots.pop", library)
+        self.assertEqual(response.status_code, 200, response.text)
+        revision = response.json()["revision"]
+        self.assertTrue(revision["requires_confirmation"])
+        self.assertEqual({w["code"] for w in revision["warnings"]}, {"templates_imported", "class_icon_fallback"})
+        stored = mvm_missions.read_revision_bytes(self.res_id, revision["revision_id"])
+        self.assertNotIn(b"#base", stored)
+        self.assertNotIn(b"custom_runner", stored)
+        self.assertIn(b'Class "Scout"', stored)
+        self.assertEqual(self._action("load", revision["revision_id"]).status_code, 409)
+
     async def test_informational_warning_and_rejected_upload(self):
         raw = MINIMAL_DECOY_POP.replace("WaveSchedule", "population")
         invalid = self._upload(raw.replace("TotalCount 8", "TotalCount 0").encode())
