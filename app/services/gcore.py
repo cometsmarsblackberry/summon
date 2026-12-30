@@ -20,8 +20,8 @@ settings = get_settings()
 
 GCORE_API_BASE = "https://api.gcore.com/cloud"
 
-# Default instance flavor
-GCORE_FLAVOR = "g1-standard-1-2"
+# Default instance flavor: 2 vCPU, 2 GB. TF2 needs more than one vCPU.
+GCORE_FLAVOR = "g2-cpu-2-2"
 
 # Flavors to try when a region rejects the requested one, preferred first;
 # selection is limited to the flavors each region has enabled. Gcore enables

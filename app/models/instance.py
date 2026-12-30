@@ -37,7 +37,7 @@ class CloudInstance(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)  # Cloud provider instance UUID
     instance_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)  # Instance ID for agent
     location: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    shape: Mapped[str] = mapped_column(String(32), nullable=False, default="vhf-1c-1gb")
+    shape: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     ip_address: Mapped[str | None] = mapped_column(String(15), nullable=True)
 
     # Which provider created this instance (for destroy/sync without location lookup)
@@ -85,7 +85,7 @@ class Provider(Base):
     billing_model: Mapped[str] = mapped_column(String(32), nullable=False, default="hourly")  # hourly, per_second
     
     # Configurable settings
-    instance_plan: Mapped[str] = mapped_column(String(32), nullable=False, default="vhf-1c-1gb")  # Instance type/plan
+    instance_plan: Mapped[str] = mapped_column(String(32), nullable=False, default="")  # Empty: the provider client's default
     
     # Max concurrent instances.
     # For providers with global quotas (e.g., Vultr): applies across all regions.

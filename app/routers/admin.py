@@ -28,6 +28,7 @@ from app.models.instance import (
 from app.models.instant import InstantAssignment, InstantHost, InstantSlot
 from app.models.cost import MonthlyCost
 from app.routers.auth import require_admin
+from app.services.cloud_provider import default_instance_plan
 from app.services.orchestrator import get_enabled_locations
 from app.utils.maps import is_valid_map_name
 from app.utils.location_flags import normalize_subdivision
@@ -1138,6 +1139,7 @@ async def create_provider(
         code=request.code,
         name=request.name,
         billing_model=request.billing_model,
+        instance_plan=default_instance_plan(request.code),
         enabled=True,
         display_order=max_order + 1,
     )

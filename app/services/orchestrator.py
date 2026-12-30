@@ -19,7 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models.instance import CloudCreationAttempt, CloudInstance, EnabledLocation, LocationProvider, Provider
 from app.models.reservation import EndReason, Reservation, ReservationStatus
-from app.services.cloud_provider import get_cloud_client, CloudProviderError, CloudCreationUncertain
+from app.services.cloud_provider import (
+    CloudCreationUncertain, CloudProviderError, default_instance_plan, get_cloud_client,
+)
 from app.services.cloud_creation import (
     AGENT_CONNECT_TIMEOUT, reconcile_creation_attempt, record_created_instance,
 )
@@ -889,11 +891,10 @@ async def seed_default_providers(db: AsyncSession) -> None:
     default_providers = [
         Provider(code="vultr", name="Vultr", billing_model="hourly", enabled=True, display_order=1),
         Provider(code="gcore", name="Gcore", billing_model="per_second", enabled=False, display_order=2),
-        Provider(
-            code="zenlayer", name="Zenlayer", billing_model="per_second",
-            instance_plan="z2a.cpu.2", enabled=False, display_order=4,
-        ),
+        Provider(code="zenlayer", name="Zenlayer", billing_model="per_second", enabled=False, display_order=4),
     ]
+    for provider in default_providers:
+        provider.instance_plan = default_instance_plan(provider.code)
 
     existing = await db.execute(select(Provider.code))
     existing_codes = {row[0] for row in existing.all()}

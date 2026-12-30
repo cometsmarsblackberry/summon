@@ -408,7 +408,7 @@ def _import_providers(conn: sqlite3.Connection, records: list[dict], mode: str) 
                     "WHERE code=?",
                     (
                         rec["name"], rec.get("billing_model", "hourly"),
-                        rec.get("instance_plan", "vhf-1c-1gb"),
+                        rec.get("instance_plan", ""),
                         rec.get("instance_limit", 10),
                         rec.get("enabled", 1), rec.get("display_order", 0),
                         rec["code"],
@@ -426,7 +426,7 @@ def _import_providers(conn: sqlite3.Connection, records: list[dict], mode: str) 
                 (
                     rec["code"], rec["name"],
                     rec.get("billing_model", "hourly"),
-                    rec.get("instance_plan", "vhf-1c-1gb"),
+                    rec.get("instance_plan", ""),
                     rec.get("instance_limit", 10),
                     rec.get("enabled", 1), rec.get("display_order", 0),
                 ),

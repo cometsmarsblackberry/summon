@@ -17,8 +17,8 @@ settings = get_settings()
 
 VULTR_API_BASE = "https://api.vultr.com/v2"
 
-# Instance plan
-VULTR_PLAN = "vhf-1c-1gb"  # High Frequency, 1 vCPU, 1GB RAM
+# Default instance plan: 2 vCPU, 2 GB. TF2 needs more than one vCPU.
+VULTR_PLAN = "vhp-2c-2gb-amd"
 
 # Fedora CoreOS image ID (stable)
 # Note: This may need to be updated periodically

@@ -87,6 +87,24 @@ def get_cloud_client(provider_code: str = "vultr") -> Optional[CloudProvider]:
     return None
 
 
+def default_instance_plan(provider_code: str) -> str:
+    """Get the instance plan a provider uses unless an admin sets one.
+
+    Plan names differ between providers, so an unknown provider gets an empty
+    plan instead of another provider's.
+    """
+    if provider_code == "vultr":
+        from app.services.vultr import VULTR_PLAN
+        return VULTR_PLAN
+    elif provider_code == "gcore":
+        from app.services.gcore import GCORE_FLAVOR
+        return GCORE_FLAVOR
+    elif provider_code == "zenlayer":
+        from app.services.zenlayer import ZENLAYER_INSTANCE_TYPE
+        return ZENLAYER_INSTANCE_TYPE
+    return ""
+
+
 def any_cloud_configured() -> bool:
     """Check if any cloud provider is configured."""
     from app.config import get_settings
