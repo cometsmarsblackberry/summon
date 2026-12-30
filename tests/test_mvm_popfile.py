@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 
 from app.services.mvm_popfile import (
+    MAX_MISSION_COOLDOWN_SECONDS,
+    MAX_SENTRY_BUSTER_DAMAGE,
+    MAX_SENTRY_BUSTER_KILLS,
     MAX_UPLOAD_BYTES,
     approved_mvm_maps,
     validate_popfile,
@@ -340,6 +343,128 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         self.assertIn("live_tank_limit_exceeded", [e.code for e in result.errors])
         capped = validate_popfile(mission.replace(b"Support", b"MaxActive 2 Support"), "mvm_decoy")
         self.assertTrue(capped.ok, capped.errors)
+
+    def test_sentry_buster_threshold_keys(self):
+        for dmg, kills in (("999999", "999"), ("0", "0")):
+            pop = MINIMAL_DECOY_POP.replace(
+                "CanBotsAttackWhileInSpawnRoom no",
+                (
+                    "CanBotsAttackWhileInSpawnRoom no\n"
+                    f"    AddSentryBusterWhenDamageDealtExceeds {dmg}\n"
+                    f"    AddSentryBusterWhenKillCountExceeds {kills}"
+                ),
+            )
+            res = validate_popfile(pop.encode("utf-8"), "mvm_decoy")
+            self.assertTrue(res.ok, res.errors)
+            self.assertIn(f'AddSentryBusterWhenDamageDealtExceeds "{dmg}"'.encode(), res.canonical_bytes)
+            self.assertIn(f'AddSentryBusterWhenKillCountExceeds "{kills}"'.encode(), res.canonical_bytes)
+            res2 = validate_popfile(res.canonical_bytes, "mvm_decoy")
+            self.assertTrue(res2.ok, res2.errors)
+            self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
+
+        bad_cases = [
+            ("AddSentryBusterWhenDamageDealtExceeds", "-1", "out_of_range"),
+            ("AddSentryBusterWhenDamageDealtExceeds", str(MAX_SENTRY_BUSTER_DAMAGE + 1), "out_of_range"),
+            ("AddSentryBusterWhenDamageDealtExceeds", "abc", "invalid_integer"),
+            ("AddSentryBusterWhenKillCountExceeds", "-1", "out_of_range"),
+            ("AddSentryBusterWhenKillCountExceeds", str(MAX_SENTRY_BUSTER_KILLS + 1), "out_of_range"),
+            ("AddSentryBusterWhenKillCountExceeds", "1.5", "invalid_integer"),
+        ]
+        for key, bad_val, expected_code in bad_cases:
+            pop = MINIMAL_DECOY_POP.replace(
+                "CanBotsAttackWhileInSpawnRoom no",
+                f"CanBotsAttackWhileInSpawnRoom no\n    {key} {bad_val}",
+            )
+            res = validate_popfile(pop.encode("utf-8"), "mvm_decoy")
+            self.assertFalse(res.ok, (key, bad_val))
+            self.assertTrue(
+                any(e.code == expected_code and e.field == key for e in res.errors),
+                (key, bad_val, res.errors),
+            )
+
+    def test_mission_cooldown_bounds_allow_suppression_values(self):
+        for val in ("1000", "9000", "999999"):
+            pop = (
+                MINIMAL_DECOY_POP
+                .replace("InitialCooldown 20", f"InitialCooldown {val}")
+                .replace("CooldownTime 30", f"CooldownTime {val}")
+            )
+            res = validate_popfile(pop.encode("utf-8"), "mvm_decoy")
+            self.assertTrue(res.ok, (val, res.errors))
+            self.assertIn(f'InitialCooldown "{val}"'.encode(), res.canonical_bytes)
+            self.assertIn(f'CooldownTime "{val}"'.encode(), res.canonical_bytes)
+            res2 = validate_popfile(res.canonical_bytes, "mvm_decoy")
+            self.assertTrue(res2.ok, res2.errors)
+            self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
+
+        too_low = MINIMAL_DECOY_POP.replace("CooldownTime 30", "CooldownTime 4")
+        res_low = validate_popfile(too_low.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res_low.ok)
+        self.assertTrue(any(e.code == "out_of_range" and e.field == "CooldownTime" for e in res_low.errors), res_low.errors)
+
+        too_high_val = str(int(MAX_MISSION_COOLDOWN_SECONDS) + 1)
+        for key, orig in (("InitialCooldown", "InitialCooldown 20"), ("CooldownTime", "CooldownTime 30")):
+            res_hi = validate_popfile(
+                MINIMAL_DECOY_POP.replace(orig, f"{key} {too_high_val}").encode("utf-8"),
+                "mvm_decoy",
+            )
+            self.assertFalse(res_hi.ok, key)
+            self.assertTrue(any(e.code == "out_of_range" and e.field == key for e in res_hi.errors), res_hi.errors)
+
+        ws_wait_hi = MINIMAL_DECOY_POP.replace("WaitBetweenSpawns 2", "WaitBetweenSpawns 301")
+        res_ws = validate_popfile(ws_wait_hi.encode("utf-8"), "mvm_decoy")
+        self.assertFalse(res_ws.ok)
+        self.assertTrue(any(e.code == "out_of_range" and e.field == "WaitBetweenSpawns" for e in res_ws.errors), res_ws.errors)
+
+    def test_support_one_wait_clamping_and_rejection(self):
+        base = """WaveSchedule { Wave {
+            WaveSpawn { Where spawnbot TotalCount 1 TFBot { Class Scout } }
+            WaveSpawn { %s }
+        } }"""
+
+        # Robot Support 1 with MaxActive and WaitBetweenSpawns 0 -> clamped to 1
+        r1 = validate_popfile(
+            (base % "Where spawnbot TotalCount 10 MaxActive 4 SpawnCount 1 WaitBetweenSpawns 0 Support 1 TFBot { Class Scout }").encode(),
+            "mvm_decoy",
+        )
+        self.assertTrue(r1.ok, r1.errors)
+        self.assertIn(b'WaitBetweenSpawns "1"', r1.canonical_bytes)
+        self.assertEqual(validate_popfile(r1.canonical_bytes, "mvm_decoy").canonical_bytes, r1.canonical_bytes)
+
+        # Robot Support 1 with MaxActive and omitted wait keys -> inserts WaitBetweenSpawns "1"
+        r2 = validate_popfile(
+            (base % "Where spawnbot TotalCount 10 MaxActive 4 SpawnCount 1 Support 1 TFBot { Class Scout }").encode(),
+            "mvm_decoy",
+        )
+        self.assertTrue(r2.ok, r2.errors)
+        self.assertIn(b'WaitBetweenSpawns "1"', r2.canonical_bytes)
+        self.assertEqual(validate_popfile(r2.canonical_bytes, "mvm_decoy").canonical_bytes, r2.canonical_bytes)
+
+        # Robot Support 1 with MaxActive and both WaitBetweenSpawns 0 & WaitBetweenSpawnsAfterDeath 0 -> both clamped
+        r3 = validate_popfile(
+            (base % "Where spawnbot TotalCount 10 MaxActive 4 SpawnCount 1 WaitBetweenSpawns 0 WaitBetweenSpawnsAfterDeath 0 Support 1 TFBot { Class Scout }").encode(),
+            "mvm_decoy",
+        )
+        self.assertTrue(r3.ok, r3.errors)
+        self.assertIn(b'WaitBetweenSpawns "1"', r3.canonical_bytes)
+        self.assertIn(b'WaitBetweenSpawnsAfterDeath "1"', r3.canonical_bytes)
+        self.assertEqual(validate_popfile(r3.canonical_bytes, "mvm_decoy").canonical_bytes, r3.canonical_bytes)
+
+        # Robot Support 1 WITHOUT MaxActive and wait < 1 -> still rejected
+        r4 = validate_popfile(
+            (base % "Where spawnbot TotalCount 10 SpawnCount 1 WaitBetweenSpawns 0 Support 1 TFBot { Class Scout }").encode(),
+            "mvm_decoy",
+        )
+        self.assertFalse(r4.ok)
+        self.assertIn("support_missing_wait", [e.code for e in r4.errors])
+
+        # Tank Support 1 (even with MaxActive 2) and wait < 1 -> still rejected
+        r5 = validate_popfile(
+            (base % "TotalCount 1 MaxActive 2 SpawnCount 1 WaitBetweenSpawns 0 Support 1 Tank { StartingPathTrackNode boss_path_a1 }").encode(),
+            "mvm_decoy",
+        )
+        self.assertFalse(r5.ok)
+        self.assertIn("support_missing_wait", [e.code for e in r5.errors])
 
     def test_rejects_forbidden_sigsegv_and_lua_blocks(self):
         for key in ("PointTemplates", "LuaScript", "PeriodicSpawn", "RandomPlacement", "ExtraSpawnPoint"):

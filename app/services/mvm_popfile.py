@@ -59,8 +59,12 @@ MAX_CURRENCY = 30_000
 MAX_HEALTH = 200_000
 MAX_TANK_SPEED = 300.0
 MAX_WAIT_SECONDS = 300.0
+MAX_MISSION_COOLDOWN_SECONDS = 1_000_000.0
+MIN_SUPPORT_WAIT_SECONDS = 1.0
 MAX_WAIT_WHEN_DONE = 120.0
 MAX_RESPAWN_WAVE_TIME = 30.0
+MAX_SENTRY_BUSTER_DAMAGE = 1_000_000_000
+MAX_SENTRY_BUSTER_KILLS = 1_000_000
 MAX_VISION_RANGE = 6000.0
 MIN_VISION_RANGE = 100.0
 MAX_SCALE = 3.0
@@ -151,6 +155,8 @@ WAVESCHEDULE_SCALAR_SINGLE = {
     "canbotsattackwhileinspawnroom": "CanBotsAttackWhileInSpawnRoom",
     "eventpopfile": "EventPopfile",
     "advanced": "Advanced",
+    "addsentrybusterwhendamagedealtexceeds": "AddSentryBusterWhenDamageDealtExceeds",
+    "addsentrybusterwhenkillcountexceeds": "AddSentryBusterWhenKillCountExceeds",
 }
 WAVESCHEDULE_BLOCK_SINGLE = {
     "templates": "Templates",
@@ -1856,6 +1862,8 @@ def _validate_wavespawn_block(
     wait_before = 0.0
     wait_between = 0.0
     wait_after_death = 0.0
+    wait_between_idx: int | None = None
+    wait_after_death_idx: int | None = None
     wait_dead: str | None = None
     wait_spawned: str | None = None
     spawner_nodes: list[_Node] = []
@@ -2075,11 +2083,13 @@ def _validate_wavespawn_block(
             f = _parse_float(val, child.line, "WaitBetweenSpawns", 0.0, MAX_WAIT_SECONDS, errors, wave=wave)
             if f is not None:
                 wait_between = f
+                wait_between_idx = len(out)
                 out.append(_Node("WaitBetweenSpawns", _format_float(f), child.line))
         elif kl == "waitbetweenspawnsafterdeath":
             f = _parse_float(val, child.line, "WaitBetweenSpawnsAfterDeath", 0.0, MAX_WAIT_SECONDS, errors, wave=wave)
             if f is not None:
                 wait_after_death = f
+                wait_after_death_idx = len(out)
                 out.append(_Node("WaitBetweenSpawnsAfterDeath", _format_float(f), child.line))
         elif kl == "randomspawn":
             if val not in ("0", "1"):
@@ -2212,14 +2222,26 @@ def _validate_wavespawn_block(
                 field="MaxActive",
             )
 
-    if support_mode == "1" and wait_between < 1.0 and wait_after_death < 1.0:
-        errors.add(
-            node.line,
-            "support_missing_wait",
-            "Non-limited Support 1 WaveSpawn requires WaitBetweenSpawns >= 1 or WaitBetweenSpawnsAfterDeath >= 1.",
-            wave=wave,
-            field="Support",
-        )
+    if support_mode == "1" and wait_between < MIN_SUPPORT_WAIT_SECONDS and wait_after_death < MIN_SUPPORT_WAIT_SECONDS:
+        if not has_tank and max_active is not None:
+            min_wait_str = _format_float(MIN_SUPPORT_WAIT_SECONDS)
+            if wait_between_idx is not None:
+                out[wait_between_idx] = _Node("WaitBetweenSpawns", min_wait_str, out[wait_between_idx].line)
+                wait_between = MIN_SUPPORT_WAIT_SECONDS
+            if wait_after_death_idx is not None:
+                out[wait_after_death_idx] = _Node("WaitBetweenSpawnsAfterDeath", min_wait_str, out[wait_after_death_idx].line)
+                wait_after_death = MIN_SUPPORT_WAIT_SECONDS
+            if wait_between_idx is None and wait_after_death_idx is None:
+                out.append(_Node("WaitBetweenSpawns", min_wait_str, node.line))
+                wait_between = MIN_SUPPORT_WAIT_SECONDS
+        else:
+            errors.add(
+                node.line,
+                "support_missing_wait",
+                "Non-limited Support 1 WaveSpawn requires WaitBetweenSpawns >= 1 or WaitBetweenSpawnsAfterDeath >= 1.",
+                wave=wave,
+                field="Support",
+            )
 
     out.extend(spawner_nodes)
     info = _WaveSpawnInfo(
@@ -2482,11 +2504,11 @@ def _validate_mission_block(
                 continue
             out.append(_Node("Objective", canon, child.line))
         elif kl == "initialcooldown":
-            f = _parse_float(val, child.line, "InitialCooldown", 0.0, MAX_WAIT_SECONDS, errors)
+            f = _parse_float(val, child.line, "InitialCooldown", 0.0, MAX_MISSION_COOLDOWN_SECONDS, errors)
             if f is not None:
                 out.append(_Node("InitialCooldown", _format_float(f), child.line))
         elif kl == "cooldowntime":
-            f = _parse_float(val, child.line, "CooldownTime", 5.0, MAX_WAIT_SECONDS, errors)
+            f = _parse_float(val, child.line, "CooldownTime", 5.0, MAX_MISSION_COOLDOWN_SECONDS, errors)
             if f is not None:
                 out.append(_Node("CooldownTime", _format_float(f), child.line))
         elif kl == "beginatwave":
@@ -2692,6 +2714,14 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
                 errors.add(child.line, "invalid_bool", "Advanced must be 0 or 1.", field="Advanced")
                 continue
             ws_out_header.append(_Node("Advanced", val, child.line))
+        elif kl == "addsentrybusterwhendamagedealtexceeds":
+            n = _parse_int(val, child.line, "AddSentryBusterWhenDamageDealtExceeds", 0, MAX_SENTRY_BUSTER_DAMAGE, errors)
+            if n is not None:
+                ws_out_header.append(_Node("AddSentryBusterWhenDamageDealtExceeds", str(n), child.line))
+        elif kl == "addsentrybusterwhenkillcountexceeds":
+            n = _parse_int(val, child.line, "AddSentryBusterWhenKillCountExceeds", 0, MAX_SENTRY_BUSTER_KILLS, errors)
+            if n is not None:
+                ws_out_header.append(_Node("AddSentryBusterWhenKillCountExceeds", str(n), child.line))
 
     if len(wave_nodes) == 0:
         errors.add(root.line, "no_waves", "WaveSchedule must contain at least one Wave block.")
