@@ -77,21 +77,29 @@ func waitForUpdateStatus(t *testing.T, transport *fakeTransport, status string, 
 }
 
 type fakePodman struct {
-	pullErr     error
-	listErr     error
-	networkErr  error
-	digest      string
-	containers  []podman.ManagedContainer
-	stopped     chan string
-	stopStarted chan string
-	stopRelease chan struct{}
-	listStarted chan struct{}
-	listRelease chan struct{}
-	pullCalls   atomic.Int32
-	listCalls   atomic.Int32
+	pullErr       error
+	listErr       error
+	networkErr    error
+	digest        string
+	containers    []podman.ManagedContainer
+	stopped       chan string
+	stopStarted   chan string
+	stopRelease   chan struct{}
+	listStarted   chan struct{}
+	listRelease   chan struct{}
+	cleanupImages func(string, string) error
+	pullCalls     atomic.Int32
+	listCalls     atomic.Int32
 }
 
 func (f *fakePodman) CheckRootlessNetwork() error { return f.networkErr }
+
+func (f *fakePodman) CleanupUnusedImages(_ context.Context, image, ready string) error {
+	if f.cleanupImages != nil {
+		return f.cleanupImages(image, ready)
+	}
+	return nil
+}
 
 func (f *fakePodman) PullImage(
 	_ context.Context, _ string, callback podman.ProgressCallback,
@@ -1330,5 +1338,32 @@ func TestStopInterruptsRestartBeforeNewBoot(t *testing.T) {
 	controller.executeSlotCommand(slot, stop)
 	if types := eventTypesForAssignment(transport, command.AssignmentID); strings.Join(types, ",") != "server.ready,server.stopped" {
 		t.Fatalf("events = %v, want ready followed by stopped", types)
+	}
+}
+
+func TestCleanupBeforePullIsIdleOnlyAndBestEffort(t *testing.T) {
+	runtime := &fakePodman{digest: "sha256:updated"}
+	definition := SlotDefinition{SlotID: 1, SlotIndex: 0, GamePort: 27015, TVPort: 27020}
+	controller, _, cleanup := configuredController(t, []SlotDefinition{definition}, &sequenceHarness{}, runtime)
+	defer cleanup()
+	const image = "registry.example/tf2:latest"
+	controller.readyImageDigest = "sha256:previous"
+	calls := 0
+	runtime.cleanupImages = func(desired, ready string) error {
+		calls++
+		if runtime.pullCalls.Load() != 0 || desired != image || ready != "sha256:previous" {
+			t.Fatalf("unexpected cleanup: %s %s", desired, ready)
+		}
+		return errors.New("cleanup failed")
+	}
+	controller.refreshImageIfIdle(image)
+	if calls != 1 || controller.imageStatus != "ready" || runtime.pullCalls.Load() != 1 {
+		t.Fatal("cleanup failure should not prevent a pull")
+	}
+	command := startCommand(definition, 91, 1, time.Now().Add(time.Hour))
+	controller.executeSlotCommand(controller.slotForCommand(command), command)
+	controller.prepareImage(image, true)
+	if calls != 1 || runtime.pullCalls.Load() != 2 {
+		t.Fatal("manual pull on an occupied host should skip cleanup")
 	}
 }

@@ -40,6 +40,7 @@ type Transport interface {
 
 type podmanRuntime interface {
 	CheckRootlessNetwork() error
+	CleanupUnusedImages(context.Context, string, string) error
 	PullImage(context.Context, string, podman.ProgressCallback) error
 	ImageDigest(context.Context, string) (string, error)
 	ListManagedContainers(context.Context) ([]podman.ManagedContainer, error)
@@ -1672,6 +1673,15 @@ func (c *Controller) prepareImageLocked(image string, force bool) {
 		"type": "host.image", "protocol": ProtocolVersion, "status": "preparing",
 		"desired_image": image, "ready_digest": lastKnownGood,
 	})
+	// Reclaim space before downloading layers, even after an out-of-space failure.
+	if c.isIdle() {
+		cleanupCtx, cancelCleanup := context.WithTimeout(c.ctx, 2*time.Minute)
+		err := c.podman.CleanupUnusedImages(cleanupCtx, image, lastKnownGood)
+		cancelCleanup()
+		if err != nil {
+			log.Printf("Instant image cleanup: %v", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	err := c.podman.PullImage(ctx, image, func(_ string, progress int, message string) {
 		c.imageMu.Lock()
@@ -1739,12 +1749,7 @@ func pinnedImageReference(image, digest string) string {
 	if digest == "" || strings.Contains(digest, "@") || !strings.HasPrefix(digest, "sha256:") {
 		return digest
 	}
-	repository := strings.SplitN(strings.TrimSpace(image), "@", 2)[0]
-	lastSlash := strings.LastIndex(repository, "/")
-	if lastColon := strings.LastIndex(repository, ":"); lastColon > lastSlash {
-		repository = repository[:lastColon]
-	}
-	return repository + "@" + digest
+	return podman.ImageRepository(image) + "@" + digest
 }
 
 // slotReporter translates legacy boot-sequence callbacks into assignment-
