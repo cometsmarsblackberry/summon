@@ -61,9 +61,31 @@ def _session_serializer():
     return URLSafeTimedSerializer(settings.secret_key, salt="session")
 
 
-def _build_login_state() -> str:
+_SAFE_LOGIN_NEXT_PATTERNS = (
+    re.compile(r"^/discord/link/start\?token=[A-Za-z0-9_-]{20,128}$"),
+    re.compile(r"^/discord/captcha\?token=[A-Za-z0-9_-]{20,128}$"),
+    re.compile(r"^/reservations/[1-9][0-9]{0,18}$"),
+    re.compile(r"^/profile$"),
+)
+
+
+def _safe_login_next(path: str | None) -> str:
+    """Return path only if it matches an exact safe post-login destination."""
+    if not path or not isinstance(path, str):
+        return "/"
+    for pattern in _SAFE_LOGIN_NEXT_PATTERNS:
+        if pattern.fullmatch(path):
+            return path
+    return "/"
+
+
+def _build_login_state(next_path: str | None = None) -> str:
     """Generate a short-lived signed login state token."""
-    return _login_state_serializer().dumps({"nonce": secrets.token_urlsafe(32)})
+    payload = {"nonce": secrets.token_urlsafe(32)}
+    safe_next = _safe_login_next(next_path)
+    if safe_next != "/":
+        payload["next"] = safe_next
+    return _login_state_serializer().dumps(payload)
 
 
 def _site_name_filename_prefix() -> str:
@@ -72,19 +94,24 @@ def _site_name_filename_prefix() -> str:
     return prefix or "site"
 
 
-def _validate_login_state(cookie_state: str | None, query_state: str | None) -> bool:
-    """Validate the signed login state echoed back on the callback."""
+def _load_login_state(cookie_state: str | None, query_state: str | None) -> dict | None:
+    """Validate and return the signed login state payload, or None."""
     if not cookie_state or not query_state:
-        return False
+        return None
     if not hmac.compare_digest(cookie_state, query_state):
-        return False
+        return None
 
     try:
-        _login_state_serializer().loads(cookie_state, max_age=LOGIN_STATE_MAX_AGE)
+        data = _login_state_serializer().loads(cookie_state, max_age=LOGIN_STATE_MAX_AGE)
     except Exception:
-        return False
+        return None
 
-    return True
+    return data if isinstance(data, dict) else None
+
+
+def _validate_login_state(cookie_state: str | None, query_state: str | None) -> bool:
+    """Validate the signed login state echoed back on the callback."""
+    return _load_login_state(cookie_state, query_state) is not None
 
 
 def _openid_nonce_issued_at(nonce: str) -> datetime | None:
@@ -277,9 +304,9 @@ async def get_steam_player_info(steam_id: str) -> dict:
 
 
 @router.get("/login")
-async def login():
+async def login(next: Optional[str] = None):
     """Redirect to Steam OpenID login."""
-    state = _build_login_state()
+    state = _build_login_state(next)
     steam_url = get_steam_login_url(_login_return_url(state))
     redirect = RedirectResponse(url=steam_url)
     redirect.set_cookie(
@@ -303,13 +330,15 @@ async def auth_callback(
 
     cookie_state = request.cookies.get(LOGIN_STATE_COOKIE)
     query_state = params.get("state")
-    if not _validate_login_state(cookie_state, query_state):
+    state_payload = _load_login_state(cookie_state, query_state)
+    if state_payload is None:
         logger.warning(
             "Login state validation failed: cookie_present=%s query_present=%s",
             cookie_state is not None,
             query_state is not None,
         )
         raise HTTPException(status_code=400, detail=t("errors.auth_failed"))
+    next_url = _safe_login_next(state_payload.get("next"))
 
     steam_id = await verify_steam_login(params, query_state)
     if not steam_id:
@@ -369,7 +398,7 @@ async def auth_callback(
     # Set session cookie (signed + time-limited cookie approach)
     session_token = _session_serializer().dumps({"user_id": user.id, "steam_id": steam_id})
     
-    redirect = RedirectResponse(url="/", status_code=302)
+    redirect = RedirectResponse(url=next_url, status_code=302)
     redirect.set_cookie(
         key="session",
         value=session_token,
@@ -489,10 +518,15 @@ async def export_account_data(
     db: AsyncSession = Depends(get_db),
 ):
     """Export all personal data for the current user (GDPR Art. 20)."""
+    from app.models.discord import DiscordLink
     from app.models.feedback import Feedback
     from app.models.reservation import Reservation
     from app.models.steam_trust_snapshot import SteamTrustSnapshot
     from app.models.upload_link import UploadLink
+
+    discord_link = await db.scalar(
+        select(DiscordLink).where(DiscordLink.user_id == user.id)
+    )
 
     # Reservations with upload links
     result = await db.execute(
@@ -589,6 +623,15 @@ async def export_account_data(
             }
             for f in feedback
         ],
+        "discord_link": (
+            {
+                "discord_user_id": discord_link.discord_user_id,
+                "discord_username": discord_link.discord_username,
+                "created_at": fmt_dt(discord_link.created_at),
+            }
+            if discord_link is not None
+            else None
+        ),
     }
     export_filename = f"{_site_name_filename_prefix()}_data_{user.steam_id}.json"
 
@@ -609,6 +652,7 @@ async def delete_account(
 
     Banned users keep a skeleton record so the ban persists.
     """
+    from app.models.discord import DiscordActionToken, DiscordBookingDraft, DiscordLink
     from app.models.feedback import Feedback
     from app.models.reservation import EndReason, Reservation, ReservationStatus
     from app.models.steam_trust_snapshot import SteamTrustSnapshot
@@ -646,6 +690,22 @@ async def delete_account(
 
     # Delete feedback (user-authored text)
     await db.execute(sql_delete(Feedback).where(Feedback.user_id == user.id))
+
+    # Delete Discord links, pending drafts and action tokens on both deletion paths
+    discord_link = await db.scalar(select(DiscordLink).where(DiscordLink.user_id == user.id))
+    draft_discord_ids = set((await db.execute(
+        select(DiscordBookingDraft.discord_user_id).where(DiscordBookingDraft.user_id == user.id)
+    )).scalars().all())
+    if discord_link is not None:
+        draft_discord_ids.add(discord_link.discord_user_id)
+    if draft_discord_ids:
+        await db.execute(
+            sql_delete(DiscordActionToken).where(
+                DiscordActionToken.discord_user_id.in_(draft_discord_ids)
+            )
+        )
+    await db.execute(sql_delete(DiscordBookingDraft).where(DiscordBookingDraft.user_id == user.id))
+    await db.execute(sql_delete(DiscordLink).where(DiscordLink.user_id == user.id))
 
     # Anonymize reservations by severing the user link
     from sqlalchemy import update as sql_update

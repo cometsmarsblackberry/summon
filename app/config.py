@@ -1,5 +1,6 @@
 """Application configuration using pydantic-settings."""
 
+import re
 from functools import lru_cache
 
 from pydantic import Field
@@ -37,6 +38,15 @@ class Settings(BaseSettings):
 
     # Discord webhook notified of new feedback (optional)
     discord_feedback_webhook_url: str = ""
+
+    # Discord /summon booking pilot (disabled by default; separate from feedback webhook)
+    discord_booking_enabled: bool = False
+    discord_application_id: str = ""
+    discord_public_key: str = ""
+    discord_client_secret: str = Field(default="", repr=False, exclude=True)
+    discord_allowed_guild_ids: str = ""
+    discord_api_base_url: str = "https://discord.com/api/v10"
+    discord_oauth_authorize_url: str = "https://discord.com/oauth2/authorize"
     
     # Base URL for callbacks
     base_url: str = "http://localhost:8000"
@@ -188,6 +198,27 @@ class Settings(BaseSettings):
         return bool(self.discord_feedback_webhook_url)
 
     @property
+    def discord_allowed_guild_id_set(self) -> frozenset[str]:
+        """Parse comma-separated Discord guild snowflakes allowed for the pilot."""
+        guilds = set()
+        for item in self.discord_allowed_guild_ids.split(","):
+            guild_id = item.strip()
+            if _SNOWFLAKE_RE.fullmatch(guild_id):
+                guilds.add(guild_id)
+        return frozenset(guilds)
+
+    @property
+    def discord_booking_configured(self) -> bool:
+        """Check if the Discord booking pilot is enabled and validly configured."""
+        return bool(
+            self.discord_booking_enabled
+            and _SNOWFLAKE_RE.fullmatch(self.discord_application_id.strip())
+            and _ED25519_PUBKEY_HEX_RE.fullmatch(self.discord_public_key.strip())
+            and self.discord_client_secret.strip()
+            and self.discord_allowed_guild_id_set
+        )
+
+    @property
     def vultr_configured(self) -> bool:
         """Check if Vultr API is configured."""
         return bool(self.vultr_api_key)
@@ -225,6 +256,8 @@ class Settings(BaseSettings):
 
 
 _DEFAULT_SECRET_KEY = "change-me-to-a-random-secret-key"
+_SNOWFLAKE_RE = re.compile(r"^[0-9]{17,20}$")
+_ED25519_PUBKEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 @lru_cache

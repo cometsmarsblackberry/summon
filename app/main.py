@@ -3,6 +3,7 @@
 import ipaddress
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -17,6 +18,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.config import get_settings
 from app.database import create_tables, async_session_maker
 from app.models.instance import LocationProvider  # noqa: F401 — registers table with Base
+from app.models.discord import (  # noqa: F401 — registers tables with Base
+    DiscordActionToken,
+    DiscordBookingDraft,
+    DiscordInteractionReceipt,
+    DiscordLink,
+)
 from app.models.setting import SiteSetting  # noqa: F401 — registers table with Base
 from app.models.steam_trust_snapshot import SteamTrustSnapshot  # noqa: F401 — registers table with Base
 from app.models.trivia import TriviaFact  # noqa: F401 — registers table with Base
@@ -31,7 +38,7 @@ from app.static_assets import (
     STATIC_ROOT,
     static_asset_url,
 )
-from app.routers import api_v1, auth, reservations, status, internal, admin, pages, ping, motd, feedback
+from app.routers import api_v1, auth, reservations, status, internal, admin, pages, ping, motd, feedback, discord
 from app.seo import (
     PublicUrlMiddleware,
     alternate_links,
@@ -56,10 +63,39 @@ settings = get_settings()
 _log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
 
+_WEBHOOK_URL_RE = re.compile(r"(/api/v\d+)?/webhooks/[^/\s\"']+/[^/\s\"'?]+")
+_SENSITIVE_QUERY_RE = re.compile(r"([?&](?:token|code|access_token|refresh_token)=)[^&\s\"']+")
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Scrub Discord webhook/interaction tokens and OAuth codes from log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            return True
+        scrubbed = _WEBHOOK_URL_RE.sub(r"\1/webhooks/[REDACTED]/[REDACTED]", rendered)
+        scrubbed = _SENSITIVE_QUERY_RE.sub(r"\1[REDACTED]", scrubbed)
+        if scrubbed != rendered:
+            record.msg = scrubbed
+            record.args = ()
+        return True
+
+
 logging.basicConfig(
     level=_log_level,
     format=_log_format,
 )
+
+# httpx/httpcore log full request URLs at INFO, which would expose Discord
+# interaction and webhook tokens.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+_redacting_filter = _SecretRedactingFilter()
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_redacting_filter)
 
 # Add rotating file handler
 os.makedirs(settings.log_dir, exist_ok=True)
@@ -70,6 +106,7 @@ _file_handler = RotatingFileHandler(
 )
 _file_handler.setLevel(_log_level)
 _file_handler.setFormatter(logging.Formatter(_log_format))
+_file_handler.addFilter(_redacting_filter)
 logging.getLogger().addHandler(_file_handler)
 
 logger = logging.getLogger(__name__)
@@ -107,24 +144,44 @@ async def lifespan(app: FastAPI):
     from app.services.timer import restore_expiry_timers
     await restore_expiry_timers()
 
-    # A process can stop between retiring a failed VM (or falling back from
-    # Instant) and starting its replacement. Only resume known pending work.
+    # A process can stop between committing a reservation and dispatching its
+    # background task, or between retiring a failed VM (or falling back from
+    # Instant) and starting its replacement. Resume pending work and expire
+    # stale undispatched starts safely.
     from app.models.instant import InstantAssignment
-    from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
+    from app.models.reservation import EndReason, Reservation, ReservationStatus, RuntimeKind
     from app.services.booking import provision_reservation_background
+    from app.services.booking_views import as_utc
+    from app.services.reservation import end_reservation
+    from datetime import datetime, timezone
     from sqlalchemy import select
     fallback_recovery_tasks: set[asyncio.Task] = set()
+    now_utc = datetime.now(timezone.utc)
+    fallback_ids: list[int] = []
+    expired_pending_count = 0
     async with async_session_maker() as db:
         fallback_rows = await db.execute(
-            select(Reservation.id)
+            select(Reservation)
             .outerjoin(
                 InstantAssignment,
                 InstantAssignment.reservation_id == Reservation.id,
             )
             .where(
-                InstantAssignment.id.is_not(None) | Reservation.cloud_retry_pending.is_(True),
-                Reservation.runtime_kind == RuntimeKind.CLOUD,
-                Reservation.instance_id.is_(None),
+                (
+                    (Reservation.runtime_kind == RuntimeKind.CLOUD)
+                    & Reservation.instance_id.is_(None)
+                    & (
+                        InstantAssignment.id.is_not(None)
+                        | Reservation.cloud_retry_pending.is_(True)
+                        | (Reservation.status == ReservationStatus.PENDING)
+                    )
+                )
+                | (
+                    (Reservation.runtime_kind == RuntimeKind.INSTANT)
+                    & (Reservation.status == ReservationStatus.PENDING)
+                    & InstantAssignment.closed_at.is_(None)
+                    & (InstantAssignment.state == "claimed")
+                ),
                 Reservation.status.in_((
                     ReservationStatus.PENDING,
                     ReservationStatus.PROVISIONING,
@@ -132,16 +189,23 @@ async def lifespan(app: FastAPI):
             )
             .distinct()
         )
-        fallback_ids = list(fallback_rows.scalars().all())
+        for reservation in fallback_rows.scalars().all():
+            if as_utc(reservation.ends_at) <= now_utc:
+                await end_reservation(reservation, db, end_reason=EndReason.EXPIRED)
+                expired_pending_count += 1
+            else:
+                fallback_ids.append(reservation.id)
     for reservation_id in fallback_ids:
         task = asyncio.create_task(provision_reservation_background(
             reservation_id, settings.database_url
         ))
         fallback_recovery_tasks.add(task)
         task.add_done_callback(fallback_recovery_tasks.discard)
+    if expired_pending_count:
+        logger.info("Expired %s stale pending reservation(s) on startup", expired_pending_count)
     if fallback_ids:
         logger.info(
-            "Resumed %s interrupted cloud fallback(s) or boot retries",
+            "Resumed %s interrupted cloud fallback(s), pending start(s), or boot retries",
             len(fallback_ids),
         )
 
@@ -318,8 +382,10 @@ async def lifespan(app: FastAPI):
     yield
     
     # Shutdown
+    from app.services.discord_booking import cancel_background_tasks as cancel_discord_tasks
     from app.services.timer import cancel_all_expiry_timers
     cancel_all_expiry_timers()
+    await cancel_discord_tasks()
     for task in fallback_recovery_tasks:
         task.cancel()
     if fallback_recovery_tasks:
@@ -377,6 +443,7 @@ app.include_router(admin.router)
 app.include_router(ping.router)
 app.include_router(feedback.router)
 app.include_router(motd.router)
+app.include_router(discord.router)
 
 _templates = Jinja2Templates(directory="templates")
 
@@ -595,6 +662,7 @@ _install_i18n_globals(_templates)
 _install_i18n_globals(pages.templates)
 _install_i18n_globals(admin.templates)
 _install_i18n_globals(motd.templates)
+_install_i18n_globals(discord.templates)
 
 
 # --- Language switcher endpoint ---

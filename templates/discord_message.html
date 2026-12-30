@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+
+{% block title %}{{ heading }}{% endblock %}
+
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-12">
+    <div class="bg-white shadow-sm rounded-lg border border-slate-200 p-6 space-y-4">
+        <h1 class="text-xl font-semibold text-slate-900">{{ heading }}</h1>
+        <p class="text-sm text-slate-600">{{ message }}</p>
+        <div class="pt-2 flex items-center gap-3">
+            {% if show_profile_link %}
+            <a href="/profile"
+               class="px-4 py-2 text-sm font-medium text-white bg-brand-600 rounded-lg hover:bg-brand-700 transition-colors">
+                {{ _('discord.view_profile') }}
+            </a>
+            {% endif %}
+            <a href="/"
+               class="px-4 py-2 text-sm font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors">
+                {{ _('error_404.back_home') }}
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

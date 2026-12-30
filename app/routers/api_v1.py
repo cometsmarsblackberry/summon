@@ -2,9 +2,8 @@
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import lru_cache
-from ipaddress import IPv4Address
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
@@ -20,6 +19,7 @@ from app.services.api_auth import ApiPrincipal, require_scope
 from app.services.booking import (
     BookingError, BookingOptions, RequestIdentity, book_reservation, end_booking,
 )
+from app.services.booking_views import as_utc as _utc, get_safe_sdr_join_details, is_sdr_address as _is_sdr_address
 from app.services.failure_messages import public_failure_reason
 
 PREFIX = "/api/v1"
@@ -70,22 +70,6 @@ class JoinInfo(BaseModel):
         "How to watch on SourceTV. Null until the server "
         "reports its SourceTV port."
     ))
-
-
-def _utc(value: datetime) -> datetime:
-    # SQLite returns naive values even when we stored aware UTC datetimes.
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def _is_sdr_address(address: str | None) -> bool:
-    # Both runtimes can store the host's public fallback address in sdr_ip.
-    # Only Steam FakeIPs in 169.254.0.0/16 may be shared through this API.
-    if not address:
-        return False
-    try:
-        return IPv4Address(address).is_link_local
-    except ValueError:
-        return False
 
 
 def _info(reservation: Reservation) -> ReservationInfo:
@@ -187,25 +171,19 @@ async def booking_join(
     to spectators.
     """
     reservation = await _owned_reservation(reservation_id, principal, db)
-    if (
-        reservation.status != ReservationStatus.ACTIVE
-        or reservation.ended_at is not None
-        or _utc(reservation.ends_at) <= datetime.now(timezone.utc)
-        or not _is_sdr_address(reservation.sdr_ip)
-        or not 1 <= (reservation.sdr_port or 0) <= 65535
-        or not reservation.password
-    ):
+    join = get_safe_sdr_join_details(reservation)
+    if join is None:
         raise HTTPException(409, detail={
             "code": "not_joinable", "message": "The server is not available to join.",
         })
     sourcetv = None
-    if 1 <= (reservation.sdr_tv_port or 0) <= 65535 and reservation.tv_password:
+    if join.sourcetv_port is not None and join.sourcetv_password:
         sourcetv = SourceTVInfo(
-            address=reservation.sdr_ip, port=reservation.sdr_tv_port,
-            password=reservation.tv_password,
+            address=join.address, port=join.sourcetv_port,
+            password=join.sourcetv_password,
         )
     return JoinInfo(
-        address=reservation.sdr_ip, port=reservation.sdr_port, password=reservation.password,
+        address=join.address, port=join.port, password=join.password,
         sourcetv=sourcetv,
     )
 

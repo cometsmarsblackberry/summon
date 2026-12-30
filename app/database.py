@@ -167,6 +167,8 @@ _ALLOWED_TABLES = frozenset({
     "trivia_facts",
     "instant_hosts", "instant_slots", "instant_assignments",
     "mvm_mission_revisions",
+    "discord_links", "discord_action_tokens", "discord_booking_drafts",
+    "discord_interaction_receipts",
 })
 
 

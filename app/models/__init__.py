@@ -10,6 +10,12 @@ from app.models.setting import SiteSetting
 from app.models.steam_trust_snapshot import SteamTrustSnapshot
 from app.models.trivia import TriviaFact
 from app.models.upload_link import UploadLink
+from app.models.discord import (
+    DiscordActionToken,
+    DiscordBookingDraft,
+    DiscordInteractionReceipt,
+    DiscordLink,
+)
 from app.models.mvm_mission import MvMMissionRevision
 
 __all__ = [
@@ -34,5 +40,9 @@ __all__ = [
     "SteamTrustSnapshot",
     "TriviaFact",
     "UploadLink",
+    "DiscordLink",
+    "DiscordActionToken",
+    "DiscordBookingDraft",
+    "DiscordInteractionReceipt",
     "MvMMissionRevision",
 ]

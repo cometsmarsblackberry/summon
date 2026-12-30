@@ -22,6 +22,9 @@ itsdangerous>=2.1.0
 # Configuration
 pydantic-settings>=2.0.0
 
+# Discord Ed25519 signature verification
+PyNaCl>=1.5.0
+
 # Country code lookup
 pycountry>=24.6.1
 

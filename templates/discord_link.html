@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}{{ _('discord.link_confirm_title') }}{% endblock %}
+
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-12">
+    <div class="bg-white shadow-sm rounded-lg border border-slate-200 p-6 space-y-5">
+        <h1 class="text-xl font-semibold text-slate-900">{{ _('discord.link_confirm_heading') }}</h1>
+        <p class="text-sm text-slate-600">{{ _('discord.link_confirm_intro') }}</p>
+
+        <div class="bg-slate-50 rounded-lg border border-slate-200 p-4 space-y-3 text-sm">
+            <div>
+                <div class="text-xs font-medium text-slate-500 uppercase tracking-wide">{{ _('discord.steam_account') }}</div>
+                <div class="text-slate-900 font-medium">{{ user.display_name }}</div>
+                <div class="text-xs text-slate-500 font-mono">{{ user.steam_id }}</div>
+            </div>
+            <div class="border-t border-slate-200 pt-3">
+                <div class="text-xs font-medium text-slate-500 uppercase tracking-wide">{{ _('discord.discord_account') }}</div>
+                <div class="text-slate-900 font-medium">{{ discord_username }}</div>
+                <div class="text-xs text-slate-500 font-mono">{{ discord_user_id }}</div>
+            </div>
+        </div>
+
+        <p class="text-xs text-slate-500">{{ _('discord.link_data_notice') }}</p>
+
+        <form method="post" action="/discord/link/confirm" class="flex items-center gap-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="confirm_token" value="{{ confirm_token }}">
+            <button type="submit"
+                    class="px-4 py-2 text-sm font-medium text-white bg-brand-600 rounded-lg hover:bg-brand-700 transition-colors">
+                {{ _('discord.link_confirm_button') }}
+            </button>
+            <a href="/profile"
+               class="px-4 py-2 text-sm font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors">
+                {{ _('home.cancel') }}
+            </a>
+        </form>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+
+{% block title %}{{ _('discord.captcha_title') }}{% endblock %}
+
+{% block content %}
+<div class="max-w-lg mx-auto px-4 py-12">
+    <div class="bg-white shadow-sm rounded-lg border border-slate-200 p-6 space-y-5">
+        <h1 class="text-xl font-semibold text-slate-900">{{ _('discord.captcha_heading') }}</h1>
+        <p class="text-sm text-slate-600">{{ _('discord.captcha_intro') }}</p>
+
+        <div class="bg-slate-50 rounded-lg border border-slate-200 p-4 space-y-2 text-sm">
+            <div><span class="text-slate-500">{{ _('discord.location_label') }}</span> <span class="font-medium text-slate-900">{{ location_label }}</span></div>
+            <div><span class="text-slate-500">{{ _('discord.map_label') }}</span> <span class="font-medium text-slate-900">{{ map_name }}</span></div>
+            {% if config_label %}
+            <div><span class="text-slate-500">{{ _('discord.config_label') }}</span> <span class="font-medium text-slate-900">{{ config_label }}</span></div>
+            {% endif %}
+            <div><span class="text-slate-500">{{ _('discord.uploads_label') }}</span> <span class="font-medium text-slate-900">{{ _('discord.uploads_on') if uploads_enabled else _('discord.uploads_off') }}</span></div>
+        </div>
+
+        {% if error %}
+        <div class="bg-red-50 border border-red-200 rounded-lg p-3 text-sm text-red-700">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        <form method="post" action="/discord/captcha" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="token" value="{{ token }}">
+            {% if hcaptcha_site_key %}
+            <div class="h-captcha" data-sitekey="{{ hcaptcha_site_key }}"></div>
+            {% endif %}
+            <div class="flex items-center gap-3">
+                <button type="submit"
+                        class="px-4 py-2 text-sm font-medium text-white bg-brand-600 rounded-lg hover:bg-brand-700 transition-colors">
+                    {{ _('discord.captcha_submit') }}
+                </button>
+                <a href="/"
+                   class="px-4 py-2 text-sm font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors">
+                    {{ _('home.cancel') }}
+                </a>
+            </div>
+        </form>
+    </div>
+</div>
+{% if hcaptcha_site_key %}
+<script src="https://js.hcaptcha.com/1/api.js" async defer></script>
+{% endif %}
+{% endblock %}

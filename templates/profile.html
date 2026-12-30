@@ -160,6 +160,24 @@
         {% endif %}
     </div>
 
+    <!-- Discord Link -->
+    {% if discord_link %}
+    <div class="bg-white shadow-sm rounded-lg border border-slate-200 p-6">
+        <h2 class="text-sm font-medium text-slate-500 uppercase tracking-wide mb-2">{{ _('profile.discord_heading') }}</h2>
+        <p class="text-sm text-slate-600 mb-3">
+            {{ _('profile.discord_linked_as', username=discord_link.discord_username or discord_link.discord_user_id) }}
+        </p>
+        <p class="text-xs text-slate-500 mb-4">{{ _('profile.discord_unlink_note') }}</p>
+        <form method="post" action="/discord/unlink">
+            <input type="hidden" name="csrf_token" value="{{ discord_unlink_csrf }}">
+            <button type="submit"
+                    class="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors">
+                {{ _('profile.discord_unlink_button') }}
+            </button>
+        </form>
+    </div>
+    {% endif %}
+
     <!-- Export Data -->
     <div class="bg-white shadow-sm rounded-lg border border-slate-200 p-6">
         <h2 class="text-sm font-medium text-slate-500 uppercase tracking-wide mb-2">{{ _('profile.export_data') }}</h2>

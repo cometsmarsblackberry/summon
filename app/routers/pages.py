@@ -58,6 +58,7 @@ async def robots_txt():
         f"Disallow: /admin\n"
         f"Disallow: /api/\n"
         f"Disallow: /auth/\n"
+        f"Disallow: /discord/\n"
         f"Disallow: /feedback\n"
         f"Disallow: /internal/\n"
         f"Disallow: /login\n"
@@ -533,7 +534,14 @@ async def profile_page(
     from app.services.settings import get_rate_limit_settings, get_steam_trust_settings
     from app.services.reservation import get_user_active_reservation
 
+    from app.models.discord import DiscordLink
+    from app.services.csrf import generate_csrf_token
     from app.services.rate_limit import get_user_daily_hours
+
+    discord_link = await db.scalar(
+        select(DiscordLink).where(DiscordLink.user_id == user.id)
+    )
+    discord_unlink_csrf = generate_csrf_token(user, "discord-unlink") if discord_link else ""
 
     active_reservation = await get_user_active_reservation(user, db)
     hourly_total, _ = await get_user_reservation_counts(user.id, db, hours=1)
@@ -562,5 +570,7 @@ async def profile_page(
             "rate_limits": rate_limits,
             "steam_trust": steam_trust,
             "age_days": age_days,
+            "discord_link": discord_link,
+            "discord_unlink_csrf": discord_unlink_csrf,
         }
     )
