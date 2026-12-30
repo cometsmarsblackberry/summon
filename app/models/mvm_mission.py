@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -30,6 +30,7 @@ class MvMMissionRevision(Base):
     wave_count: Mapped[int] = mapped_column(Integer, nullable=False)
     wavespawn_count: Mapped[int] = mapped_column(Integer, nullable=False)
     tank_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    warnings: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     # uploaded | selected | applied | restored | failed | quarantined
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
     failure_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -38,3 +39,7 @@ class MvMMissionRevision(Base):
     )
     selected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     applied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return any(warning.get("requires_confirmation") for warning in self.warnings or [])

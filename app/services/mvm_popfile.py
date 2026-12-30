@@ -12,8 +12,8 @@ Every uploaded popfile is treated as hostile input:
 - Map I/O outputs checked against reviewed per-map allowlists with no Param or Delay.
 - Spawn locations, tank paths, items, attributes, icons, counts, waits, and wave
   dependency DAGs strictly validated.
-- Output is serialized strictly from the validated AST (comments stripped, canonical
-  casing and quoting, LF line endings).
+- Compatibility changes produce warnings. Serialized output must pass a second
+  validation unchanged with compatibility fixes disabled.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ MAX_TEMPLATES = 512
 MAX_ITEMS_PER_BOT = 16
 MAX_ATTRIBUTES_PER_BLOCK = 64
 MAX_ERRORS = 100
+MAX_WARNINGS = 100
 
 MAX_INVADERS = 22
 MAX_TOTAL_COUNT_PER_WAVESPAWN = 512
@@ -99,6 +100,14 @@ _SAFE_SOUND_RE = re.compile(r"^[A-Za-z0-9_./\-]{1,128}$")
 _CONDITIONAL_RE = re.compile(r"^\[!?\$[A-Za-z0-9_]+\]$")
 _SAFE_NAME_ASCII_RE = re.compile(r"^[\x20-\x7e]{1,64}$")
 _SAFE_DESC_ASCII_RE = re.compile(r"^[\x20-\x7e]{1,128}$")
+
+# Map only these exact custom HUD names to icons shipped with TF2.
+CLASS_ICON_ALIASES = {
+    "heavy_steelfist_giant": "heavy_steelfist",
+    "scout_bat_giant": "scout_bat",
+    "soldier_burstfire_giant": "soldier_burstfire",
+    "demoknight_samurai_giant": "demoknight_samurai",
+}
 
 OUTPUT_EVENTS = frozenset({
     "initwaveoutput",
@@ -329,7 +338,7 @@ ALLOWED_SOUNDS = frozenset({
 
 
 @dataclass(frozen=True)
-class PopfileError:
+class PopfileIssue:
     line: int
     wave: int | None
     field: str | None
@@ -344,6 +353,18 @@ class PopfileError:
             "code": self.code,
             "message": self.message,
         }
+
+
+class PopfileError(PopfileIssue):
+    """A validation failure that prevents upload."""
+
+
+@dataclass(frozen=True)
+class PopfileWarning(PopfileIssue):
+    requires_confirmation: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "requires_confirmation": self.requires_confirmation}
 
 
 @dataclass(frozen=True)
@@ -377,6 +398,7 @@ class PopfileValidationResult:
     canonical_text: str | None = None
     canonical_bytes: bytes | None = None
     summary: PopfileSummary | None = None
+    warnings: list[PopfileWarning] = field(default_factory=list)
 
 
 @dataclass
@@ -401,10 +423,32 @@ class _ParseAbort(Exception):
     """Raised when input is too malformed or large to continue safely."""
 
 
-class _ErrorList:
-    def __init__(self, limit: int = MAX_ERRORS):
+class _Diagnostics:
+    def __init__(self, *, compatibility: bool = False):
         self.items: list[PopfileError] = []
-        self.limit = limit
+        self.warnings: list[PopfileWarning] = []
+        self.compatibility = compatibility
+
+    def warn(
+        self,
+        line: int,
+        code: str,
+        message: str,
+        *,
+        field: str,
+        wave: int | None = None,
+        requires_confirmation: bool = False,
+    ) -> None:
+        # Keep warning volume independent of the error budget.
+        if len(self.warnings) < MAX_WARNINGS:
+            self.warnings.append(
+                PopfileWarning(line, wave, field, code, message, requires_confirmation)
+            )
+        elif self.warnings[-1].code != "warnings_truncated":
+            self.warnings[-1] = PopfileWarning(
+                self.warnings[-1].line, None, None, "warnings_truncated",
+                "Additional compatibility changes are not shown.", requires_confirmation=True,
+            )
 
     def add(
         self,
@@ -415,7 +459,7 @@ class _ErrorList:
         wave: int | None = None,
         field: str | None = None,
     ) -> None:
-        if len(self.items) < self.limit:
+        if len(self.items) < MAX_ERRORS:
             self.items.append(
                 PopfileError(
                     line=max(1, int(line)),
@@ -431,7 +475,7 @@ class _ErrorList:
 
     @property
     def full(self) -> bool:
-        return len(self.items) >= self.limit
+        return len(self.items) >= MAX_ERRORS
 
 
 @dataclass(frozen=True)
@@ -540,7 +584,7 @@ def get_map_profile_info(map_name: str) -> dict[str, Any] | None:
     }
 
 
-def _check_text_hygiene(raw: bytes, errors: _ErrorList) -> str | None:
+def _check_text_hygiene(raw: bytes, errors: _Diagnostics) -> str | None:
     if not raw:
         errors.add(1, "empty_file", "The uploaded popfile is empty.")
         return None
@@ -602,7 +646,7 @@ def _check_text_hygiene(raw: bytes, errors: _ErrorList) -> str | None:
     return text
 
 
-def _tokenize(text: str, errors: _ErrorList, *, allow_internal: bool = False) -> list[_Token]:
+def _tokenize(text: str, errors: _Diagnostics, *, allow_internal: bool = False) -> list[_Token]:
     tokens: list[_Token] = []
     i = 0
     n = len(text)
@@ -708,7 +752,7 @@ def _tokenize(text: str, errors: _ErrorList, *, allow_internal: bool = False) ->
 
 def _parse_tokens(
     tokens: list[_Token],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     allow_base: bool = True,
 ) -> tuple[list[tuple[str, int]], list[_Node]]:
@@ -930,7 +974,7 @@ def _load_trusted_bases() -> dict[str, dict[str, _Node]]:
         if digest != info["sha256"]:
             raise RuntimeError(f"Trusted template file {base_name} failed SHA-256 verification")
         text = raw.decode("utf-8")
-        errs = _ErrorList()
+        errs = _Diagnostics()
         tokens = _tokenize(text, errs, allow_internal=True)
         _, roots = _parse_tokens(tokens, errs, allow_base=False)
         if errs or len(roots) != 1 or not roots[0].is_block:
@@ -952,7 +996,7 @@ def _parse_int(
     field: str,
     lo: int,
     hi: int,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int | None = None,
 ) -> int | None:
@@ -993,7 +1037,7 @@ def _parse_float(
     field: str,
     lo: float,
     hi: float,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int | None = None,
 ) -> float | None:
@@ -1058,7 +1102,7 @@ def _validate_structure_keys(
     scalar_multi: dict[str, str],
     block_single: dict[str, str],
     block_multi: dict[str, str],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     wave: int | None = None,
     allow_output_error_detail: bool = False,
 ) -> bool:
@@ -1164,7 +1208,7 @@ def _validate_structure_keys(
 def _validate_output_block(
     node: _Node,
     map_profile: _MapProfile,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int | None = None,
 ) -> _Node | None:
@@ -1241,7 +1285,7 @@ def _validate_attributes_block(
     node: _Node,
     context: str,
     catalog: _Catalog,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int | None = None,
     is_item_attrs: bool = False,
@@ -1337,10 +1381,10 @@ def _validate_tfbot_fields(
     nodes: list[_Node],
     catalog: _Catalog,
     map_profile: _MapProfile,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int | None = None,
-    allow_template: bool = True,
+    expanded: bool = False,
     in_event_change: bool = False,
     from_trusted_base: bool = False,
     check_required_class: bool = False,
@@ -1433,7 +1477,7 @@ def _validate_tfbot_fields(
                         map_profile,
                         errors,
                         wave=wave,
-                        allow_template=False,
+                        expanded=expanded,
                         in_event_change=True,
                         from_trusted_base=from_trusted_base,
                         check_required_class=False,
@@ -1445,7 +1489,7 @@ def _validate_tfbot_fields(
         val = str(node.value)
         if kl == "template":
             has_template = True
-            if not allow_template:
+            if expanded or in_event_change:
                 errors.add(
                     node.line,
                     "template_forbidden_here",
@@ -1478,7 +1522,17 @@ def _validate_tfbot_fields(
                 continue
             out.append(_Node("Class", canon, node.line))
         elif kl == "classicon":
-            canon = catalog.class_icons_map.get(val.lower())
+            icon = val.lower()
+            if errors.compatibility and val.isascii() and icon in CLASS_ICON_ALIASES:
+                icon = CLASS_ICON_ALIASES[icon]
+                # Report the source field once, even if a template is used many times.
+                if not expanded:
+                    errors.warn(
+                        node.line, "class_icon_replaced",
+                        f"Replaced ClassIcon {val!r} with {icon!r}. HUD entries may merge.",
+                        field="ClassIcon", wave=wave, requires_confirmation=True,
+                    )
+            canon = catalog.class_icons_map.get(icon)
             if canon is None:
                 errors.add(
                     node.line,
@@ -1675,7 +1729,7 @@ def _merge_template_nodes(base_nodes: list[_Node], override_nodes: list[_Node]) 
 def _resolve_template_expansion(
     tfbot_nodes: list[_Node],
     all_templates: dict[str, tuple[_Node, bool]],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     line: int,
     wave: int | None,
@@ -1733,7 +1787,7 @@ def _resolve_template_expansion(
 def _validate_tank_block(
     node: _Node,
     map_profile: _MapProfile,
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int,
 ) -> _Node | None:
@@ -1837,9 +1891,10 @@ def _validate_wavespawn_block(
     map_profile: _MapProfile,
     all_templates: dict[str, tuple[_Node, bool]],
     expanded_budget: list[int],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int,
+    wave_spawn_names: set[str],
 ) -> tuple[_Node | None, _WaveSpawnInfo]:
     assert isinstance(node.value, list)
     _validate_structure_keys(
@@ -1893,7 +1948,6 @@ def _validate_wavespawn_block(
             map_profile,
             errors,
             wave=wave,
-            allow_template=True,
             check_required_class=True,
         )
         # Expand templates to verify effective values and budget
@@ -1912,7 +1966,7 @@ def _validate_wavespawn_block(
             map_profile,
             errors,
             wave=wave,
-            allow_template=False,
+            expanded=True,
             from_trusted_base=all_trusted,
             check_required_class=True,
         )
@@ -2051,6 +2105,15 @@ def _validate_wavespawn_block(
         elif kl == "waitforallspawned":
             if not _SAFE_IDENT_RE.fullmatch(val):
                 errors.add(child.line, "invalid_name", f"Invalid WaitForAllSpawned target {val!r}.", wave=wave, field="WaitForAllSpawned")
+                continue
+            # TF2 waits only for matching groups in the current wave. Never
+            # guess a replacement or include a missing edge in overlap checks.
+            if errors.compatibility and val.lower() not in wave_spawn_names:
+                errors.warn(
+                    child.line, "unmatched_wait_removed",
+                    f"Removed WaitForAllSpawned {val!r}. No group in this wave has that name.",
+                    field="WaitForAllSpawned", wave=wave, requires_confirmation=True,
+                )
                 continue
             wait_spawned = val
             out.append(_Node("WaitForAllSpawned", val, child.line))
@@ -2204,6 +2267,26 @@ def _validate_wavespawn_block(
             wave=wave,
             field="SpawnCount",
         )
+    if (
+        errors.compatibility
+        and spawn_count == 1
+        and len(spawner_nodes) == 1
+        and spawner_nodes[0].key == "Squad"
+        and max_active is not None
+        and 1 < max_squad_size <= max_active
+        and total_count is not None
+        and total_count % max_squad_size == 0
+        and not any(child.key.lower() == "support" for child in node.value)
+    ):
+        # Reserve a whole fixed squad without raising MaxActive or TotalCount.
+        spawn_node = next(n for n in out if n.key == "SpawnCount")
+        spawn_count = eff_spawn = max_squad_size
+        spawn_node.value = str(spawn_count)
+        errors.warn(
+            spawn_node.line, "squad_spawn_count_adjusted",
+            f"Changed SpawnCount from 1 to {spawn_count} to fit the squad. Spawn timing may change.",
+            field="SpawnCount", wave=wave, requires_confirmation=True,
+        )
     if max_squad_size > 0:
         if spawn_count is not None and spawn_count < max_squad_size:
             errors.add(
@@ -2263,7 +2346,7 @@ def _validate_wavespawn_block(
 
 def _validate_wave_dependencies(
     infos: list[_WaveSpawnInfo],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int,
 ) -> None:
@@ -2342,7 +2425,7 @@ def _validate_wave_dependencies(
 
 def _check_live_tank_bound(
     infos: list[_WaveSpawnInfo],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave: int,
 ) -> None:
@@ -2417,8 +2500,8 @@ def _check_live_tank_bound(
             tanks[0].line,
             "live_tank_limit_exceeded",
             (
-                f"Wave {wave} could spawn up to {best} concurrent tanks, "
-                f"exceeding the limit of {MAX_LIVE_TANKS}. Serialize tank groups with WaitForAllDead."
+                f"Wave {wave} may exceed the limit of {MAX_LIVE_TANKS} concurrent tanks. "
+                "Serialize tank groups with WaitForAllDead."
             ),
             wave=wave,
             field="Tank",
@@ -2431,7 +2514,7 @@ def _validate_mission_block(
     map_profile: _MapProfile,
     all_templates: dict[str, tuple[_Node, bool]],
     expanded_budget: list[int],
-    errors: _ErrorList,
+    errors: _Diagnostics,
     *,
     wave_count: int,
 ) -> _Node | None:
@@ -2461,7 +2544,6 @@ def _validate_mission_block(
                 catalog,
                 map_profile,
                 errors,
-                allow_template=True,
                 check_required_class=True,
             )
             expanded, all_trusted = _resolve_template_expansion(
@@ -2484,7 +2566,7 @@ def _validate_mission_block(
                 catalog,
                 map_profile,
                 errors,
-                allow_template=False,
+                expanded=True,
                 from_trusted_base=all_trusted,
                 check_required_class=True,
             )
@@ -2512,7 +2594,8 @@ def _validate_mission_block(
             if f is not None:
                 out.append(_Node("CooldownTime", _format_float(f), child.line))
         elif kl == "beginatwave":
-            n = _parse_int(val, child.line, "BeginAtWave", 1, max(1, wave_count), errors)
+            last_start = min(MAX_WAVES, wave_count + 1) if errors.compatibility else wave_count
+            n = _parse_int(val, child.line, "BeginAtWave", 1, max(1, last_start), errors)
             if n is not None:
                 begin_wave = n
                 out.append(_Node("BeginAtWave", str(n), child.line))
@@ -2543,6 +2626,21 @@ def _validate_mission_block(
         errors.add(node.line, "missing_where", "Mission block requires at least one Where spawn.", field="Where")
     if not has_bot:
         errors.add(node.line, "missing_tfbot", "Mission block requires a TFBot.", field="TFBot")
+    # Validate the entire block, including expansion, before considering omission.
+    if begin_wave is not None and begin_wave > wave_count:
+        start = next(n for n in out if n.key == "BeginAtWave")
+        if errors.compatibility and begin_wave == wave_count + 1 and run_waves == 1:
+            errors.warn(
+                start.line, "inactive_mission_removed",
+                f"Omitted a one-wave Mission starting at wave {begin_wave}. The last wave is {wave_count}.",
+                field="BeginAtWave",
+            )
+            return None
+        errors.add(
+            start.line, "out_of_range",
+            f"BeginAtWave must be between 1 and {wave_count} (got {begin_wave}).",
+            field="BeginAtWave",
+        )
     return _Node("Mission", out, node.line)
 
 
@@ -2586,7 +2684,29 @@ def _serialize_canonical(bases: list[str], root: _Node) -> str:
 
 def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult:
     """Validate an uploaded raw .pop file against a target official MvM map."""
-    errors = _ErrorList()
+    result = _validate_popfile(raw_bytes, map_name, compatibility=True)
+    if not result.ok:
+        return result
+
+    # Only store output accepted unchanged with all compatibility fixes disabled.
+    assert result.canonical_bytes is not None
+    strict = _validate_popfile(result.canonical_bytes, map_name, compatibility=False)
+    if not strict.ok or strict.canonical_bytes != result.canonical_bytes:
+        return PopfileValidationResult(
+            ok=False,
+            errors=[PopfileError(
+                1, None, "file", "canonical_validation_failed",
+                "The canonical mission did not pass strict revalidation.",
+            )],
+            warnings=result.warnings,
+        )
+    return result
+
+
+def _validate_popfile(
+    raw_bytes: bytes, map_name: str, *, compatibility: bool
+) -> PopfileValidationResult:
+    errors = _Diagnostics(compatibility=compatibility)
     profiles = _load_map_profiles()
     map_key = (map_name or "").strip().lower()
     map_profile = profiles.get(map_key)
@@ -2620,7 +2740,12 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
         )
         return PopfileValidationResult(ok=False, errors=errors.items)
     root = roots[0]
-    if root.key.lower() != "waveschedule":
+    if compatibility and root.key.lower() == "population":
+        errors.warn(
+            root.line, "population_root_normalized",
+            "Changed the population root to WaveSchedule.", field="WaveSchedule",
+        )
+    elif root.key.lower() != "waveschedule":
         errors.add(
             root.line,
             "invalid_root",
@@ -2710,6 +2835,13 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
                 continue
             ws_out_header.append(_Node("EventPopfile", "Halloween", child.line))
         elif kl == "advanced":
+            # TF2 treats Advanced as a presence flag.
+            if compatibility and val == "3":
+                errors.warn(
+                    child.line, "advanced_normalized",
+                    "Changed Advanced from 3 to 1.", field="Advanced",
+                )
+                val = "1"
             if val not in ("0", "1"):
                 errors.add(child.line, "invalid_bool", "Advanced must be 0 or 1.", field="Advanced")
                 continue
@@ -2789,7 +2921,6 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
                 catalog,
                 map_profile,
                 errors,
-                allow_template=True,
                 check_required_class=False,
             )
             expanded_body, _ = _resolve_template_expansion(
@@ -2805,7 +2936,7 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
                 catalog,
                 map_profile,
                 errors,
-                allow_template=False,
+                expanded=True,
                 check_required_class=False,
             )
             tmpl_out_list.append(_Node(tnode.key, canon_body, tnode.line))
@@ -2848,6 +2979,14 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
         )
         wave_out: list[_Node] = []
         ws_infos: list[_WaveSpawnInfo] = []
+        # Forward references and repeated names are valid.
+        wave_spawn_names = {
+            str(name.value).lower()
+            for group in wnode.value
+            if group.key.lower() == "wavespawn" and isinstance(group.value, list)
+            for name in group.value
+            if name.key.lower() == "name" and not name.is_block
+        }
         ws_in_wave = 0
         wave_total_count = 0
         wave_tank_count = 0
@@ -2887,6 +3026,7 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
                         expanded_budget,
                         errors,
                         wave=w_idx,
+                        wave_spawn_names=wave_spawn_names,
                     )
                     ws_infos.append(info)
                     wave_total_count += info.total_count
@@ -2968,7 +3108,7 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
         canon_waves.append(_Node("Wave", wave_out, wnode.line))
 
     if errors:
-        return PopfileValidationResult(ok=False, errors=errors.items)
+        return PopfileValidationResult(ok=False, errors=errors.items, warnings=errors.warnings)
 
     ws_children: list[_Node] = list(ws_out_header)
     if canon_templates_node is not None:
@@ -2984,7 +3124,7 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
             "canonical_too_large",
             f"Canonical popfile exceeds {MAX_UPLOAD_BYTES} bytes.",
         )
-        return PopfileValidationResult(ok=False, errors=errors.items)
+        return PopfileValidationResult(ok=False, errors=errors.items, warnings=errors.warnings)
 
     summary = PopfileSummary(
         map_name=map_profile.map_name,
@@ -3002,4 +3142,5 @@ def validate_popfile(raw_bytes: bytes, map_name: str) -> PopfileValidationResult
         canonical_text=canon_text,
         canonical_bytes=canon_bytes,
         summary=summary,
+        warnings=errors.warnings,
     )

@@ -1072,6 +1072,8 @@ def _revision_to_dict(rev) -> dict:
         "wave_count": rev.wave_count,
         "wavespawn_count": rev.wavespawn_count,
         "tank_count": rev.tank_count,
+        "warnings": rev.warnings or [],
+        "requires_confirmation": rev.requires_confirmation,
         "status": rev.status,
         "failure_reason": rev.failure_reason,
         "created_at": rev.created_at.isoformat() if rev.created_at else None,
@@ -1082,6 +1084,10 @@ def _revision_to_dict(rev) -> dict:
 
 class MvMMissionActionRequest(BaseModel):
     revision_id: str = Field(..., min_length=16, max_length=16)
+    accept_compatibility_fixes: bool = Field(
+        False, strict=True,
+        description="Set to true after reviewing warnings when the revision requires confirmation.",
+    )
 
 
 @router.get("/{reservation_id}/mvm-mission")
@@ -1252,16 +1258,19 @@ async def upload_mvm_mission(
                         "message": "Only .pop mission files are accepted.",
                     }
                 ],
+                "warnings": [],
             },
         )
 
     validation = validate_popfile(raw_bytes, real_map)
+    warnings = [warning.to_dict() for warning in validation.warnings]
     if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
         return JSONResponse(
             status_code=422,
             content={
                 "ok": False,
                 "errors": [err.to_dict() for err in validation.errors],
+                "warnings": warnings,
             },
         )
 
@@ -1278,6 +1287,7 @@ async def upload_mvm_mission(
         wave_count=validation.summary.wave_count,
         wavespawn_count=validation.summary.wavespawn_count,
         tank_count=validation.summary.tank_count,
+        warnings=warnings,
         status="uploaded",
     )
     db.add(rev)
@@ -1314,6 +1324,7 @@ async def upload_mvm_mission(
         "ok": True,
         "revision": _revision_to_dict(rev),
         "summary": validation.summary.to_dict(),
+        "warnings": warnings,
     }
 
 
@@ -1364,6 +1375,11 @@ async def _apply_mvm_mission_action(
         raise HTTPException(
             status_code=409,
             detail="This revision was quarantined after a failed load or runtime violation.",
+        )
+    if rev.requires_confirmation and not body.accept_compatibility_fixes:
+        raise HTTPException(
+            status_code=409,
+            detail="Review and accept the compatibility changes before loading this mission.",
         )
 
     real_map = _effective_mvm_map(reservation)

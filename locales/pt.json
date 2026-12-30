@@ -255,6 +255,8 @@
         "mvm_status_quarantined": "Quarantined",
         "mvm_wave_progress": "Wave {wave} / {total}",
         "mvm_reset_warning": "Loading or replacing a mission resets current wave progress and keeps cheats and bot commands disabled.",
+        "mvm_compatibility_changes": "Alterações de compatibilidade",
+        "mvm_accept_changes": "Aceito estas alterações na missão.",
         "mvm_validation_errors": "Validation failed",
         "mvm_line_label": "Line {line}",
         "mvm_wave_label": "Wave {wave}",

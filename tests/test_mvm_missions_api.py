@@ -138,6 +138,51 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["mvm_mission"]
 
+    async def test_revision_warnings_survive_refresh_and_require_confirmation(self):
+        raw = MINIMAL_DECOY_POP.replace("Class Scout", "Class Scout ClassIcon scout_bat_giant")
+        upload = self._upload(raw.encode()).json()
+        revision = upload["revision"]
+        self.assertTrue(revision["requires_confirmation"])
+        self.assertEqual(upload["warnings"], revision["warnings"])
+        warning, = upload["warnings"]
+        self.assertEqual(warning["code"], "class_icon_replaced")
+        self.assertEqual(warning["wave"], 1)
+        self.assertTrue(warning["requires_confirmation"])
+        rev_id = revision["revision_id"]
+        stored = mvm_missions.read_revision_bytes(self.res_id, rev_id)
+        self.assertIn(b'ClassIcon "scout_bat"', stored)
+        self.assertNotIn(b"scout_bat_giant", stored)
+        mvm_missions.clear_mission_state(77)
+        self.assertEqual(self.client.get(self.path).json()["revisions"][0], revision)
+        for action in ("load", "replace"):
+            self.assertEqual(self._action(action, rev_id).status_code, 409)
+        self.assertIsNone(mvm_missions.get_mission_state(77))
+        accepted = self.client.post(
+            self.path + "/load", headers=self._csrf_headers(),
+            json={"revision_id": rev_id, "accept_compatibility_fixes": True},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+    async def test_informational_warning_and_rejected_upload(self):
+        raw = MINIMAL_DECOY_POP.replace("WaveSchedule", "population")
+        invalid = self._upload(raw.replace("TotalCount 8", "TotalCount 0").encode())
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(invalid.json()["warnings"][0]["code"], "population_root_normalized")
+        self.assertEqual(self.client.get(self.path).json()["revisions"], [])
+        revision = self._upload(raw.encode()).json()["revision"]
+        self.assertFalse(revision["requires_confirmation"])
+        self.assertEqual(self._action("replace", revision["revision_id"]).status_code, 200)
+
+    async def test_upgrade_allows_existing_revisions_without_warnings(self):
+        revision = self._upload().json()["revision"]
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE mvm_mission_revisions DROP COLUMN warnings")
+            await _create_and_migrate(conn)
+        saved = self.client.get(self.path).json()["revisions"][0]
+        self.assertEqual(saved["warnings"], [])
+        self.assertFalse(saved["requires_confirmation"])
+        self.assertEqual(self._action("load", revision["revision_id"]).status_code, 200)
+
     async def test_quarantine_survives_delayed_confirmation_and_restart(self):
         rev = self._upload().json()["revision"]["revision_id"]
         seq = self._action("load", rev).json()["seq"]

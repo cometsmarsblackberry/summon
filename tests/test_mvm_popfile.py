@@ -9,6 +9,7 @@ from app.services.mvm_popfile import (
     MAX_SENTRY_BUSTER_DAMAGE,
     MAX_SENTRY_BUSTER_KILLS,
     MAX_UPLOAD_BYTES,
+    MAX_WARNINGS,
     approved_mvm_maps,
     validate_popfile,
 )
@@ -104,6 +105,137 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         res2 = validate_popfile(res.canonical_bytes, "mvm_decoy")
         self.assertTrue(res2.ok, res2.errors)
         self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
+
+    def test_population_and_advanced_aliases_preserve_strict_validation(self):
+        raw = MINIMAL_DECOY_POP.replace("WaveSchedule", "PoPuLaTiOn").replace(
+            "StartingCurrency", "Advanced 3\n    StartingCurrency"
+        )
+        result = validate_popfile(raw.encode(), "mvm_decoy")
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(
+            [(w.code, w.line, w.requires_confirmation) for w in result.warnings],
+            [("population_root_normalized", 4, False), ("advanced_normalized", 6, False)],
+        )
+        self.assertIn(b'Advanced "1"', result.canonical_bytes)
+        self.assertIn(b"WaveSchedule", result.canonical_bytes)
+        again = validate_popfile(result.canonical_bytes, "mvm_decoy")
+        self.assertEqual(again.warnings, [])
+        self.assertEqual(again.canonical_bytes, result.canonical_bytes)
+        for bad, code in [
+            (raw + "WaveSchedule {}", "extra_root"),
+            (raw.replace("PoPuLaTiOn", "Other"), "invalid_root"),
+            (raw.replace("Advanced 3", "Advanced 2"), "invalid_bool"),
+            (raw.replace("Advanced 3", "Advanced 3 Advanced 0"), "duplicate_key"),
+            (raw.replace("Action Trigger", "Action RunScriptCode"), "output_action_forbidden"),
+            (raw.replace("WaitBeforeStarting 0", "WaitBeforeStarting 10s"), "invalid_number"),
+        ]:
+            res = validate_popfile(bad.encode(), "mvm_decoy")
+            self.assertIn(code, [e.code for e in res.errors])
+            self.assertIsNone(res.canonical_bytes)
+
+    def test_only_exact_icon_aliases_are_replaced_once_per_source(self):
+        raw = """WaveSchedule {
+            Templates { Fast { Class Scout ClassIcon ICON } }
+            Wave {
+                WaveSpawn { Where spawnbot TotalCount 1 TFBot { Template Fast } }
+                WaveSpawn { Where spawnbot TotalCount 1 TFBot { Template Fast } }
+            }
+        }"""
+        for name in ("heavy_steelfist", "scout_bat", "soldier_burstfire", "demoknight_samurai"):
+            result = validate_popfile(raw.replace("ICON", name.upper() + "_GIANT").encode(), "mvm_decoy")
+            self.assertTrue(result.ok, result.errors)
+            self.assertEqual(len(result.warnings), 1)
+            warning = result.warnings[0]
+            self.assertEqual((warning.code, warning.line, warning.wave), ("class_icon_replaced", 2, None))
+            self.assertTrue(warning.requires_confirmation)
+            self.assertIn(f'ClassIcon "{name}"', result.canonical_text)
+        stock = validate_popfile(raw.replace("ICON", "Sniper_bow_multi").encode(), "mvm_decoy")
+        self.assertTrue(stock.ok, stock.errors)
+        self.assertFalse(stock.warnings)
+        for bad in ("other_giant", "scout_bat_giant_more", "../scout_bat_giant"):
+            rejected = validate_popfile(raw.replace("ICON", bad).encode(), "mvm_decoy")
+            self.assertIn("unknown_class_icon", [e.code for e in rejected.errors])
+
+    def test_only_valid_single_wave_mission_after_last_wave_is_omitted(self):
+        raw = MINIMAL_DECOY_POP.replace("BeginAtWave 1", "BeginAtWave 2").replace(
+            "RunForThisManyWaves 2", "RunForThisManyWaves 1"
+        )
+        result = validate_popfile(raw.encode(), "mvm_decoy")
+        self.assertTrue(result.ok, result.errors)
+        self.assertNotIn(b"Mission", result.canonical_bytes)
+        self.assertEqual([w.code for w in result.warnings], ["inactive_mission_removed"])
+        for bad, code in [
+            (raw.replace("BeginAtWave 2", "BeginAtWave 3"), "out_of_range"),
+            (raw.replace("RunForThisManyWaves 1", "RunForThisManyWaves 2"), "out_of_range"),
+            (raw.replace("RunForThisManyWaves 1", ""), "out_of_range"),
+            (raw.replace("T_TFBot_SentryBuster", "Missing"), "unresolved_template"),
+            (raw.replace("Objective DestroySentries", "Objective Unknown"), "invalid_objective"),
+        ]:
+            res = validate_popfile(bad.encode(), "mvm_decoy")
+            self.assertIn(code, [e.code for e in res.errors])
+            self.assertIsNone(res.canonical_bytes)
+
+    def test_unmatched_spawn_wait_never_drops_valid_or_unsafe_dependencies(self):
+        raw = b"""WaveSchedule { Wave {
+            WaveSpawn { Name a Where spawnbot TotalCount 1
+                WaitForAllSpawned missing TFBot { Class Soldier } }
+            WaveSpawn { Name b Where spawnbot TotalCount 1 TFBot { Class Scout } }
+        } }"""
+        result = validate_popfile(raw, "mvm_decoy")
+        self.assertTrue(result.ok, result.errors)
+        self.assertNotIn(b"WaitForAllSpawned", result.canonical_bytes)
+        warning, = result.warnings
+        self.assertEqual((warning.code, warning.line, warning.wave), ("unmatched_wait_removed", 3, 1))
+        self.assertTrue(warning.requires_confirmation)
+        forward = raw.replace(b"missing", b"B")
+        valid = validate_popfile(forward, "mvm_decoy")
+        self.assertIn(b'WaitForAllSpawned "B"', valid.canonical_bytes)
+        self.assertEqual(valid.warnings, [])
+        for bad, code in [
+            (raw.replace(b"missing", b"a"), "wavespawn_cycle"),
+            (raw.replace(b"missing", b"bad/name"), "invalid_name"),
+            (raw.replace(b"WaitForAllSpawned", b"WaitForAllDead"), "unresolved_wavespawn_dependency"),
+            (forward.replace(b"Name b", b"Name b Support 1 WaitBetweenSpawns 2"),
+             "dependency_on_infinite_support"),
+            (forward.replace(b"Name b", b"Name b WaitForAllSpawned a"), "wavespawn_cycle"),
+            (raw.replace(b"TotalCount 1", b"TotalCount 5").replace(
+                b"TFBot { Class Soldier }", b"Tank { StartingPathTrackNode boss_path_a1 }"
+            ), "live_tank_limit_exceeded"),
+        ]:
+            res = validate_popfile(bad, "mvm_decoy")
+            self.assertIn(code, [e.code for e in res.errors])
+
+    def test_squad_repair_requires_whole_batches_and_existing_capacity(self):
+        squad = b"Squad { TFBot { Class Scout } TFBot { Class Soldier } }"
+        raw = (b"WaveSchedule { Wave { WaveSpawn { Where spawnbot TotalCount 4 "
+               b"MaxActive 3 SpawnCount 1 " + squad + b" } } }")
+        result = validate_popfile(raw, "mvm_decoy")
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual([w.code for w in result.warnings], ["squad_spawn_count_adjusted"])
+        self.assertTrue(result.warnings[0].requires_confirmation)
+        self.assertEqual(result.canonical_bytes, validate_popfile(
+            raw.replace(b"SpawnCount 1", b"SpawnCount 2"), "mvm_decoy"
+        ).canonical_bytes)
+        for bad in [
+            raw.replace(b"TotalCount 4", b"TotalCount 3"),
+            raw.replace(b"MaxActive 3", b"MaxActive 1"),
+            raw.replace(b"MaxActive 3", b""),
+            raw.replace(squad, b"RandomChoice { " + squad + b" }"),
+            raw.replace(squad, b"Support Limited " + squad),
+        ]:
+            res = validate_popfile(bad, "mvm_decoy")
+            self.assertIn("spawn_smaller_than_squad", [e.code for e in res.errors])
+
+    def test_warning_limit_cannot_hide_validation_errors(self):
+        templates = " ".join(
+            f"T{i} {{ Class Scout ClassIcon scout_bat_giant }}" for i in range(MAX_WARNINGS + 1)
+        )
+        raw = MINIMAL_DECOY_POP.replace("StartingCurrency", f"Templates {{ {templates} }} StartingCurrency")
+        res = validate_popfile(raw.replace("TotalCount 8", "TotalCount 0").encode(), "mvm_decoy")
+        self.assertIn("out_of_range", [e.code for e in res.errors])
+        self.assertEqual(len(res.warnings), MAX_WARNINGS)
+        self.assertEqual(res.warnings[-1].code, "warnings_truncated")
+        self.assertTrue(res.warnings[-1].requires_confirmation)
 
     def test_rejects_binary_nul_invalid_utf8_and_bidi_chars(self):
         for name, raw, expected_code in [
@@ -585,7 +717,7 @@ class MvMPopfileValidatorTests(unittest.TestCase):
                 res2 = validate_popfile(res.canonical_bytes, m.group(1))
                 self.assertTrue(res2.ok, f"Round-trip failed for {name}: {res2.errors}")
                 self.assertEqual(res2.canonical_bytes, res.canonical_bytes)
-        self.assertGreaterEqual(checked_pass, 15)
+        self.assertGreaterEqual(checked_pass, 27)
 
 
 if __name__ == "__main__":

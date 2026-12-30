@@ -1677,6 +1677,7 @@
                 mvmUploading: false,
                 mvmActing: false,
                 mvmErrors: [],
+                mvmAcceptedRevision: null,
                 mvmMessage: '',
                 mvmError: '',
                 mvmPoll: null,
@@ -1716,6 +1717,11 @@
                     return this.mvmRevisions.length ? this.mvmRevisions[0] : null;
                 },
 
+                get mvmNeedsConfirmation() {
+                    return this.latestRevision?.requires_confirmation
+                        && this.mvmAcceptedRevision !== this.latestRevision.revision_id;
+                },
+
                 get mvmStatusLabel() {
                     const labels = {
                         stock: {{ _('status.mvm_status_stock') | tojson | forceescape }},
@@ -1743,6 +1749,7 @@
                         });
                         const data = await resp.json().catch(() => ({}));
                         if (resp.ok && data.ok) {
+                            this.mvmRevisions = [data.revision];
                             this.mvmMessage = `${data.revision.display_label} (${data.revision.wave_count}w, ${data.revision.size_bytes} B)`;
                             this.mvmFile = null;
                             if (this.$refs.mvmFileInput) this.$refs.mvmFileInput.value = '';
@@ -1761,6 +1768,7 @@
 
                 async runMvMAction(action, revisionId) {
                     if (this.mvmActing || this.mvmCooldown > 0) return;
+                    if (action !== 'restore' && this.mvmNeedsConfirmation) return;
                     this.mvmActing = true;
                     this.mvmError = '';
                     this.mvmMessage = '';
@@ -1771,7 +1779,10 @@
                         };
                         if (action !== 'restore') {
                             opts.headers['Content-Type'] = 'application/json';
-                            opts.body = JSON.stringify({ revision_id: revisionId });
+                            opts.body = JSON.stringify({
+                                revision_id: revisionId,
+                                accept_compatibility_fixes: this.mvmAcceptedRevision === revisionId,
+                            });
                         }
                         const resp = await fetch(`/api/reservations/{{ reservation.id }}/mvm-mission/${action}`, opts);
                         const data = await resp.json().catch(() => ({}));
@@ -1838,15 +1849,35 @@
                         <span class="truncate font-medium text-slate-800" x-text="latestRevision?.display_label"></span>
                         <span class="shrink-0 font-mono text-slate-500" x-text="latestRevision?.status"></span>
                     </div>
+                    <div x-show="latestRevision?.warnings?.length" x-cloak role="status"
+                        class="space-y-2 rounded border border-amber-200 bg-amber-50 p-3 text-amber-800">
+                        <p class="font-semibold">{{ _('status.mvm_compatibility_changes') }}</p>
+                        <ul class="max-h-48 space-y-1 overflow-y-auto">
+                            <template x-for="(warning, idx) in latestRevision?.warnings || []" :key="idx">
+                                <li class="break-words">
+                                    <span class="font-mono font-semibold"
+                                        x-text="{{ _('status.mvm_line_label') | tojson | forceescape }}.replace('{line}', warning.line)"></span>
+                                    <span x-show="warning.wave" class="ml-1 font-mono"
+                                        x-text="{{ _('status.mvm_wave_label') | tojson | forceescape }}.replace('{wave}', warning.wave)"></span>
+                                    <span class="ml-1" x-text="warning.message"></span>
+                                </li>
+                            </template>
+                        </ul>
+                        <label x-show="latestRevision?.requires_confirmation" class="flex items-start gap-2 font-medium">
+                            <input type="checkbox" :checked="mvmAcceptedRevision === latestRevision?.revision_id"
+                                @change="mvmAcceptedRevision = $event.target.checked ? latestRevision.revision_id : null">
+                            {{ _('status.mvm_accept_changes') }}
+                        </label>
+                    </div>
                     <p class="text-slate-500">{{ _('status.mvm_reset_warning') }}</p>
                     <div class="flex flex-wrap items-center gap-2">
                         <button type="button" @click="runMvMAction('load', latestRevision.revision_id)"
-                            :disabled="mvmActing || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
+                            :disabled="mvmActing || mvmNeedsConfirmation || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
                             class="rounded border border-brand-200 bg-brand-50 px-2.5 py-1 text-xs font-medium text-brand-800 hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-50">
                             {{ _('status.mvm_load') }}
                         </button>
                         <button type="button" @click="runMvMAction('replace', latestRevision.revision_id)"
-                            :disabled="mvmActing || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
+                            :disabled="mvmActing || mvmNeedsConfirmation || mvmCooldown > 0 || latestRevision?.status === 'quarantined'"
                             class="rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50">
                             {{ _('status.mvm_replace') }}
                         </button>
