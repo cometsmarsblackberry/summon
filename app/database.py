@@ -116,6 +116,7 @@ async def _create_and_migrate(conn) -> None:
     await _migrate_upload_link_identity(conn)
     await _migrate_add_column(conn, "users", "ban_reason", "VARCHAR(255)")
     await _migrate_add_column(conn, "reservations", "plugin_api_key", "VARCHAR(64) DEFAULT ''")
+    await _migrate_add_column(conn, "reservations", "mvm_mission_seq", "INTEGER NOT NULL DEFAULT 0")
     await _migrate_add_column(conn, "users", "deleted_at", "DATETIME")
     # Provider priority: track which provider created each instance
     await _migrate_add_column(conn, "cloud_instances", "provider_code", "VARCHAR(32)")

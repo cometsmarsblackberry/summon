@@ -1,16 +1,18 @@
+import asyncio
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
-from app.database import Base, get_db
+from app.database import Base, _create_and_migrate, get_db
 from app.models.mvm_mission import MvMMissionRevision
 from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
 from app.models.user import User
@@ -92,9 +94,11 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
             p.start()
 
         self.client = TestClient(self.app)
+        self.path = f"/api/reservations/{self.res_id}/mvm-mission"
         mvm_missions.clear_mission_state(77)
 
     async def asyncTearDown(self):
+        self.client.close()
         mvm_missions.clear_mission_state(77)
         for p in reversed(self.patches):
             p.stop()
@@ -103,6 +107,175 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
 
     def _csrf_headers(self):
         return {"X-Requested-With": "Summon", "Sec-Fetch-Site": "same-origin"}
+
+    def _upload(self, raw=MINIMAL_DECOY_POP.encode()):
+        return self.client.post(
+            self.path + "/upload", headers=self._csrf_headers(),
+            files={"file": ("sample.pop", raw, "text/plain")},
+        )
+
+    def _action(self, action, revision=None):
+        return self.client.post(
+            self.path + "/" + action, headers=self._csrf_headers(),
+            json={"revision_id": revision} if revision else None,
+        )
+
+    def _heartbeat(self, status, seq, revision=None, error=None):
+        fields = {
+            "map": "mvm_decoy", "player_count": 1, "mvm_mode": True,
+            "mvm_custom_status": status, "mvm_ack_seq": seq,
+            "mvm_popfile": f"mvm_decoy_summon_{revision}" if revision else "mvm_decoy",
+            "mvm_wave": 1, "mvm_max_waves": 1 if revision else 8,
+        }
+        if revision:
+            fields["mvm_custom_revision"] = revision
+        if error:
+            fields["mvm_custom_error"] = error
+        response = self.client.post(
+            "/internal/reservations/77/players", headers={"X-API-Key": "res-key-77"},
+            json=fields,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["mvm_mission"]
+
+    async def test_quarantine_survives_delayed_confirmation_and_restart(self):
+        rev = self._upload().json()["revision"]["revision_id"]
+        seq = self._action("load", rev).json()["seq"]
+        self._heartbeat("active", seq, rev)
+        restore = self._heartbeat("quarantined", seq, rev, "Exceeded live tank limit.")
+        self.assertEqual(restore["action"], "restore")
+        self.assertEqual(self._heartbeat("active", seq, rev), restore)
+        self.assertIsNone(self._heartbeat("stock", restore["seq"]))
+        for restart in (False, True):
+            if restart:
+                mvm_missions.clear_mission_state(77)
+            self.assertIsNone(self._heartbeat("active", seq, rev))
+            state = self.client.get(self.path).json()
+            self.assertEqual(state["live"]["status"], "stock")
+            self.assertIsNone(state["live"]["error"])
+            self.assertIsNone(state["live"]["custom_revision"])
+            self.assertEqual(state["revisions"][0]["status"], "quarantined")
+            self.assertIn("tank", state["revisions"][0]["failure_reason"])
+            self.assertEqual(self._action("replace", rev).status_code, 409)
+
+    async def test_commands_survive_web_restarts_before_and_after_a_heartbeat(self):
+        rev = self._upload().json()["revision"]["revision_id"]
+        self._heartbeat("stock", 7)
+        mvm_missions.clear_mission_state(77)
+        load_seq = self._action("load", rev).json()["seq"]
+        self.assertGreater(load_seq, 7)
+        self.assertEqual(self._heartbeat("stock", 7)["seq"], load_seq)
+        self._heartbeat("active", load_seq, rev)
+        self._heartbeat("selected", load_seq, rev)
+        self.assertEqual(self.client.get(self.path).json()["live"]["status"], "active")
+
+        mvm_missions.clear_mission_state(77)
+        restore_seq = self._action("restore").json()["seq"]
+        self.assertGreater(restore_seq, load_seq)
+        directive = self._heartbeat("active", load_seq, rev)
+        self.assertEqual((directive["action"], directive["seq"]), ("restore", restore_seq))
+        self.assertIsNone(self._heartbeat("stock", restore_seq))
+
+        mvm_missions.clear_mission_state(77)
+        self._heartbeat("stock", restore_seq)
+        replace_seq = self._action("replace", rev).json()["seq"]
+        self.assertGreater(replace_seq, restore_seq)
+        self.assertEqual(self._heartbeat("stock", restore_seq)["seq"], replace_seq)
+        self._heartbeat("active", replace_seq, rev)
+        self.assertEqual(self.client.get(self.path).json()["revisions"][0]["status"], "applied")
+
+    async def test_upgrade_preserves_running_reservations_and_commands_in_flight(self):
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE reservations DROP COLUMN mvm_mission_seq")
+            await _create_and_migrate(conn)
+        rev = self._upload().json()["revision"]["revision_id"]
+        seq = self._action("load", rev).json()["seq"]
+        self.assertEqual(seq, 1)
+        mvm_missions.clear_mission_state(77)
+        self._heartbeat("stock", 0)
+        self.assertEqual(self.client.get(self.path).json()["revisions"][0]["status"], "selected")
+        self._heartbeat("active", seq, rev)
+        self.assertEqual(self.client.get(self.path).json()["revisions"][0]["status"], "applied")
+        mvm_missions.clear_mission_state(77)
+        self.assertGreater(self._action("restore").json()["seq"], seq)
+
+    async def test_in_game_stock_switch_clears_the_selected_revision(self):
+        rev = self._upload().json()["revision"]["revision_id"]
+        seq = self._action("load", rev).json()["seq"]
+        self._heartbeat("active", seq, rev)
+        self.assertIsNone(self._heartbeat("stock", seq))
+        self.assertIsNone(self._heartbeat("active", seq, rev))
+        result = self.client.get(self.path).json()
+        self.assertEqual(result["live"]["status"], "stock")
+        self.assertIsNone(result["live"]["custom_revision"])
+        self.assertIsNone(result["live"]["desired_revision"])
+        self.assertEqual(result["revisions"][0]["status"], "restored")
+        fetch = self.client.get(
+            f"/internal/reservations/77/mvm-mission/{rev}", headers={"X-API-Key": "res-key-77"}
+        )
+        self.assertEqual(fetch.status_code, 404)
+        mvm_missions.clear_mission_state(77)
+        self.assertIsNone(self._heartbeat("active", seq, rev))
+        after_restart = self.client.get(self.path).json()
+        self.assertEqual(after_restart["live"]["status"], "stock")
+        self.assertIsNone(after_restart["live"]["custom_revision"])
+
+    async def test_rejects_oversized_and_unauthorized_bodies_before_multipart_parsing(self):
+        with patch("starlette.formparsers.MultiPartParser.parse", new_callable=AsyncMock) as parse:
+            no_csrf = self.client.post(self.path + "/upload", files={"file": ("sample.pop", b"")})
+            self.assertEqual(no_csrf.status_code, 403)
+            self.current_user = self.other
+            self.assertEqual(self._upload().status_code, 404)
+            self.current_user = self.owner
+            self.assertEqual(self._upload(b"x" * (MAX_UPLOAD_BYTES * 2)).status_code, 413)
+
+            async def chunks():
+                yield b"x" * MAX_UPLOAD_BYTES
+                yield b"x" * 16384
+                self.fail("Oversize stream was not stopped")
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+            ) as client:
+                for extra in ({}, {"Content-Length": "1"}):
+                    response = await client.post(
+                        self.path + "/upload", content=chunks(),
+                        headers={**self._csrf_headers(), "Content-Type": "multipart/form-data; boundary=a", **extra},
+                    )
+                    self.assertEqual(response.status_code, 413)
+            parse.assert_not_called()
+        multiple = self.client.post(
+            self.path + "/upload", headers=self._csrf_headers(),
+            files=[("file", ("one.pop", b"")), ("file", ("two.pop", b""))],
+        )
+        self.assertEqual(multiple.status_code, 400)
+        self.assertFalse(self.missions_dir.exists())
+
+    async def test_upload_file_size_and_revision_quota(self):
+        self.assertEqual(self._upload(b"invalid").status_code, 422)
+        exact = MINIMAL_DECOY_POP.encode().ljust(MAX_UPLOAD_BYTES, b" ")
+        self.assertEqual(self._upload(exact + b" ").status_code, 413)
+        self.assertEqual(self._upload(exact).status_code, 200)
+        for _ in range(mvm_missions.MAX_REVISIONS_PER_RESERVATION - 2):
+            self.assertEqual(self._upload().status_code, 200)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+        ) as client:
+            responses = await asyncio.gather(*(
+                client.post(
+                    self.path + "/upload", headers=self._csrf_headers(),
+                    files={"file": (f"{i}.pop", MINIMAL_DECOY_POP.encode())},
+                )
+                for i in range(2)
+            ))
+        self.assertEqual(sorted(r.status_code for r in responses), [200, 429])
+        mvm_missions.clear_mission_state(77)
+        self.assertEqual(self._upload().status_code, 429)
+        files = list((self.missions_dir / str(self.res_id)).iterdir())
+        self.assertEqual(len(files), mvm_missions.MAX_REVISIONS_PER_RESERVATION)
+        async with self.session_maker() as db:
+            revisions = (await db.scalars(select(MvMMissionRevision))).all()
+            self.assertEqual(len(revisions), len(files))
 
     async def test_full_upload_load_fetch_confirm_quarantine_cleanup_flow(self):
         # 1. CSRF rejected without header

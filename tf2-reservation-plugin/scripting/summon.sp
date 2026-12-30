@@ -22,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.28"
+#define PLUGIN_VERSION "1.6.29"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -259,8 +259,9 @@ bool g_bCustomMvMActive = false;
 bool g_bCustomMvMGuardActive = false;
 char g_sCustomMvMStatus[16] = "stock";
 char g_sCustomMvMRevision[32];
-char g_sCustomMvMExpectedMap[MAX_MAP_NAME_LENGTH];
-char g_sCustomMvMExpectedSHA256[65];
+char g_sCustomMvMExpectedName[MAX_MAP_NAME_LENGTH + 32];
+int g_iMvMMaxInvadersRestore;
+int g_iCustomMvMRestoreSeq = -1; // 0 for automatic recovery, positive for a backend request.
 int g_iCustomMvMAckSeq = 0;
 int g_iCustomMvMLastSeq = 0;
 int g_iCustomMvMDownloadGen = 0;
@@ -540,16 +541,7 @@ public void OnMapInit(const char[] mapName)
 {
     // The previous map's entities and scripts are gone and this map's have
     // not been created yet.
-    g_bCustomMvMActive = false;
-    g_bCustomMvMGuardActive = false;
-    g_sCustomMvMRevision[0] = '\0';
-    g_sCustomMvMExpectedMap[0] = '\0';
-    g_sCustomMvMExpectedSHA256[0] = '\0';
-    strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "stock");
-    g_sCustomMvMError[0] = '\0';
-    g_fCustomMvMWaveStartedAt = 0.0;
-    g_iCustomMvMSpawnHead = 0;
-    g_iCustomMvMSpawnCount = 0;
+    ResetCustomMvMState();
     if (g_bCheatsGuardActive && !g_cvCheats.BoolValue)
         StopCheatsGuard();
 }
@@ -4520,7 +4512,8 @@ void StartCheatsGuard()
 {
     if (!g_bCheatsGuardActive)
     {
-        g_cvPointServerCommand.GetString(g_sPointServerCommandRestore, sizeof(g_sPointServerCommandRestore));
+        if (!g_bCustomMvMGuardActive)
+            g_cvPointServerCommand.GetString(g_sPointServerCommandRestore, sizeof(g_sPointServerCommandRestore));
         g_bCheatsGuardActive = true;
         LogMessage("[summon] sv_cheats is on; map entities and scripts cannot run server commands until a map loads with it off");
     }
@@ -4638,6 +4631,8 @@ void EngageCustomMvMGuard()
     {
         if (g_cvPointServerCommand != null && !g_bCheatsGuardActive)
             g_cvPointServerCommand.GetString(g_sPointServerCommandRestore, sizeof(g_sPointServerCommandRestore));
+        if (g_cvMvMMaxInvaders != null)
+            g_iMvMMaxInvadersRestore = g_cvMvMMaxInvaders.IntValue;
         g_bCustomMvMGuardActive = true;
     }
     if (g_cvPointServerCommand != null)
@@ -4646,6 +4641,33 @@ void EngageCustomMvMGuard()
         g_cvCheats.SetInt(0);
     if (g_cvMvMMaxInvaders != null && g_cvMvMMaxInvaders.IntValue != MVM_MAX_INVADERS)
         g_cvMvMMaxInvaders.SetInt(MVM_MAX_INVADERS);
+}
+
+void ResetCustomMvMState(bool keepQuarantine = false)
+{
+    g_bCustomMvMActive = false;
+    if (g_bCustomMvMGuardActive)
+    {
+        g_bCustomMvMGuardActive = false;
+        if (g_cvMvMMaxInvaders != null)
+            g_cvMvMMaxInvaders.SetInt(g_iMvMMaxInvadersRestore);
+        if (g_cvPointServerCommand != null && !g_bCheatsGuardActive)
+            g_cvPointServerCommand.SetString(g_sPointServerCommandRestore);
+    }
+
+    if (g_iCustomMvMRestoreSeq > 0)
+        g_iCustomMvMAckSeq = g_iCustomMvMRestoreSeq;
+    g_iCustomMvMRestoreSeq = -1;
+    g_sCustomMvMExpectedName[0] = '\0';
+    g_fCustomMvMWaveStartedAt = 0.0;
+    g_iCustomMvMSpawnHead = 0;
+    g_iCustomMvMSpawnCount = 0;
+    if (!keepQuarantine)
+    {
+        g_sCustomMvMRevision[0] = '\0';
+        strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "stock");
+        g_sCustomMvMError[0] = '\0';
+    }
 }
 
 void HandleCustomMvMDirective(JSONObject directive)
@@ -4667,7 +4689,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (StrEqual(action, "restore"))
     {
-        RestoreStockMvMMission(seq, "Restored stock mission.");
+        RestoreStockMvMMission(seq);
         return;
     }
 
@@ -4738,10 +4760,6 @@ void HandleCustomMvMDirective(JSONObject directive)
     pack.WriteString(realMap);
     pack.WriteString(sha256);
     pack.WriteString(tmpPath);
-
-    strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
-    strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
-    g_sCustomMvMError[0] = '\0';
 
     HTTPRequest request = new HTTPRequest(url);
     request.SetHeader("X-API-Key", apiKey);
@@ -4833,10 +4851,16 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
         return;
     }
 
+    if (g_hCustomMvMWatchdogTimer != INVALID_HANDLE)
+    {
+        KillTimer(g_hCustomMvMWatchdogTimer);
+        g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
+    }
+    g_iCustomMvMRestoreSeq = -1;
+    g_bCustomMvMActive = false;
     EngageCustomMvMGuard();
     strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
-    strcopy(g_sCustomMvMExpectedMap, sizeof(g_sCustomMvMExpectedMap), realMap);
-    strcopy(g_sCustomMvMExpectedSHA256, sizeof(g_sCustomMvMExpectedSHA256), expectedSha);
+    strcopy(g_sCustomMvMExpectedName, sizeof(g_sCustomMvMExpectedName), finalName);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
     g_sCustomMvMError[0] = '\0';
     g_iCustomMvMAckSeq = seq;
@@ -4845,12 +4869,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
 
     if (g_hCustomMvMVerifyTimer != INVALID_HANDLE)
         KillTimer(g_hCustomMvMVerifyTimer);
-    DataPack verifyPack = new DataPack();
-    verifyPack.WriteCell(gen);
-    verifyPack.WriteCell(seq);
-    verifyPack.WriteString(revId);
-    verifyPack.WriteString(finalName);
-    g_hCustomMvMVerifyTimer = CreateTimer(1.5, Timer_VerifyCustomMvMLoad, verifyPack, TIMER_FLAG_NO_MAPCHANGE);
+    g_hCustomMvMVerifyTimer = CreateTimer(1.5, Timer_VerifyCustomMvMLoad, gen, TIMER_FLAG_NO_MAPCHANGE);
 }
 
 void CleanupCustomMvMFilesExcept(const char[] keepPath)
@@ -4886,34 +4905,25 @@ bool HasInGameDefender()
     return false;
 }
 
-public Action Timer_VerifyCustomMvMLoad(Handle timer, DataPack pack)
+public Action Timer_VerifyCustomMvMLoad(Handle timer, int gen)
 {
     g_hCustomMvMVerifyTimer = INVALID_HANDLE;
-    pack.Reset();
-    int gen = pack.ReadCell();
-    int seq = pack.ReadCell();
-    char revId[32];
-    char expectedName[MAX_MAP_NAME_LENGTH + 32];
-    pack.ReadString(revId, sizeof(revId));
-    pack.ReadString(expectedName, sizeof(expectedName));
-    delete pack;
-
     if (gen != g_iCustomMvMDownloadGen || !IsMannVsMachine() || GetMvMResource() == -1)
         return Plugin_Stop;
 
     char currentPop[MAX_MAP_NAME_LENGTH + 32];
     GetCurrentMvMMission(currentPop, sizeof(currentPop));
     int totalWaves = GetMvMWaveTotal();
-    if (!StrEqual(currentPop, expectedName, false))
+    if (!StrEqual(currentPop, g_sCustomMvMExpectedName, false))
     {
-        QuarantineAndRestoreStock(seq, revId, "TF2 rejected or fell back from the custom mission file.");
+        QuarantineAndRestoreStock("TF2 rejected or fell back from the custom mission file.");
         return Plugin_Stop;
     }
     if (totalWaves <= 0)
     {
         if (HasInGameDefender())
         {
-            QuarantineAndRestoreStock(seq, revId, "TF2 loaded no waves from the custom mission file.");
+            QuarantineAndRestoreStock("TF2 loaded no waves from the custom mission file.");
             return Plugin_Stop;
         }
         // On an empty hibernating MvM server TF2 selects m_iszMvMPopfileName
@@ -4957,63 +4967,44 @@ void FailCustomMvMMission(int seq, const char[] revId, const char[] statusValue,
     SendPlayerUpdate();
 }
 
-void QuarantineAndRestoreStock(int seq, const char[] revId, const char[] reason)
+void QuarantineAndRestoreStock(const char[] reason)
 {
-    g_bCustomMvMActive = false;
-    if (g_hCustomMvMWatchdogTimer != INVALID_HANDLE)
-    {
-        KillTimer(g_hCustomMvMWatchdogTimer);
-        g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
-    }
-    CleanupCustomMvMFiles();
-
-    g_iCustomMvMAckSeq = seq;
-    strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "quarantined");
     strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
-
-    if (IsMannVsMachine() && GetMvMResource() != -1)
-    {
-        char realMap[MAX_MAP_NAME_LENGTH];
-        GetCurrentMap(realMap, sizeof(realMap));
-        ServerCommand("tf_mvm_popfile \"%s\"", realMap);
-    }
-
-    AnnounceMvM(0, "Custom mission quarantined (%s). Restored stock mission.", reason);
-    LogError("[summon] Custom MvM mission %s quarantined: %s", revId, reason);
+    AnnounceMvM(0, "Custom mission quarantined (%s). Restoring stock mission.", reason);
+    LogError("[summon] Custom MvM mission %s quarantined: %s", g_sCustomMvMRevision, reason);
+    RestoreStockMvMMission(0);
     SendPlayerUpdate();
 }
 
-void RestoreStockMvMMission(int seq, const char[] message)
+void RestoreStockMvMMission(int seq)
 {
     g_bCustomMvMActive = false;
+    g_iCustomMvMRestoreSeq = seq;
     if (g_hCustomMvMVerifyTimer != INVALID_HANDLE)
     {
         KillTimer(g_hCustomMvMVerifyTimer);
         g_hCustomMvMVerifyTimer = INVALID_HANDLE;
     }
-    if (g_hCustomMvMWatchdogTimer != INVALID_HANDLE)
-    {
-        KillTimer(g_hCustomMvMWatchdogTimer);
-        g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
-    }
     CleanupCustomMvMFiles();
-
-    g_iCustomMvMAckSeq = seq;
-    g_sCustomMvMRevision[0] = '\0';
-    g_sCustomMvMExpectedMap[0] = '\0';
-    g_sCustomMvMExpectedSHA256[0] = '\0';
-    strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "stock");
-    g_sCustomMvMError[0] = '\0';
-
-    if (IsMannVsMachine() && GetMvMResource() != -1)
+    if (!IsMannVsMachine())
     {
-        char realMap[MAX_MAP_NAME_LENGTH];
-        GetCurrentMap(realMap, sizeof(realMap));
-        ServerCommand("tf_mvm_popfile \"%s\"", realMap);
+        ResetCustomMvMState(seq == 0);
+        SendPlayerUpdate();
+        return;
     }
-    AnnounceMvM(0, "%s", message);
-    SendPlayerUpdate();
+
+    // ServerCommand is queued. Keep the guard until the resource reports
+    // a stock popfile, including when recovery started inside the watchdog.
+    char realMap[MAX_MAP_NAME_LENGTH];
+    GetCurrentMap(realMap, sizeof(realMap));
+    char currentPop[MAX_MAP_NAME_LENGTH + 32];
+    if (GetMvMResource() != -1)
+        GetCurrentMvMMission(currentPop, sizeof(currentPop));
+    if (!StrEqual(currentPop, realMap, false))
+        ServerCommand("tf_mvm_popfile \"%s\"", realMap);
+    if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
+        g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
 void RecordCustomMvMBotSpawn()
@@ -5032,45 +5023,51 @@ void RecordCustomMvMBotSpawn()
             recent++;
     }
     if (recent > MVM_MAX_SPAWNS_PER_10S)
-    {
-        char revCopy[32];
-        strcopy(revCopy, sizeof(revCopy), g_sCustomMvMRevision);
-        QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "Exceeded robot spawn rate limit.");
-    }
+        QuarantineAndRestoreStock("Exceeded robot spawn rate limit.");
 }
 
 public Action Timer_CustomMvMWatchdog(Handle timer)
 {
-    if (!(g_bCustomMvMActive || g_bCustomMvMGuardActive) || !IsMannVsMachine() || GetMvMResource() == -1)
+    if (!IsMannVsMachine() || GetMvMResource() == -1)
+        return Plugin_Continue;
+
+    char currentPop[MAX_MAP_NAME_LENGTH + 32];
+    GetCurrentMvMMission(currentPop, sizeof(currentPop));
+    if (currentPop[0] == '\0')
+        return Plugin_Continue;
+
+    // Votes and sm_mission can change the popfile without changing the map.
+    // Preserve the players' choice and retire the staged file and its guard.
+    if (StrContains(currentPop, "_summon_", false) == -1)
     {
         g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
+        if (g_iCustomMvMRestoreSeq < 0)
+            CleanupCustomMvMFiles();
+        else
+            AnnounceMvM(0, "Restored stock mission.");
+        ResetCustomMvMState(g_iCustomMvMRestoreSeq == 0);
+        SendPlayerUpdate();
         return Plugin_Stop;
     }
+    if (g_iCustomMvMRestoreSeq >= 0)
+        return Plugin_Continue;
+    if (!StrEqual(currentPop, g_sCustomMvMExpectedName, false))
+    {
+        QuarantineAndRestoreStock("TF2 switched to an unexpected custom mission file.");
+        return Plugin_Continue;
+    }
 
-    // Pending confirmation while server was empty: promote once waves initialize,
-    // or quarantine if the filename changed away or waves failed after a join.
+    // An empty server may only initialize waves once a defender joins.
     if (!g_bCustomMvMActive && g_sCustomMvMRevision[0] != '\0' && StrEqual(g_sCustomMvMStatus, "selected"))
     {
-        char expectedName[MAX_MAP_NAME_LENGTH + 32];
-        Format(expectedName, sizeof(expectedName), "%s_summon_%s", g_sCustomMvMExpectedMap, g_sCustomMvMRevision);
-        char currentPop[MAX_MAP_NAME_LENGTH + 32];
-        GetCurrentMvMMission(currentPop, sizeof(currentPop));
         int totalWaves = GetMvMWaveTotal();
-        char revCopy[32];
-        strcopy(revCopy, sizeof(revCopy), g_sCustomMvMRevision);
-        if (!StrEqual(currentPop, expectedName, false))
-        {
-            QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "TF2 rejected or fell back from the custom mission file.");
-            return Plugin_Stop;
-        }
         if (totalWaves > 0)
         {
             ActivateVerifiedCustomMvM(totalWaves);
         }
         else if (HasInGameDefender())
         {
-            QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "TF2 loaded no waves from the custom mission file.");
-            return Plugin_Stop;
+            QuarantineAndRestoreStock("TF2 loaded no waves from the custom mission file.");
         }
         return Plugin_Continue;
     }
@@ -5097,18 +5094,16 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
     while ((entity = FindEntityByClassname(entity, "tank_boss")) != -1)
         tanks++;
 
-    char revCopy[32];
-    strcopy(revCopy, sizeof(revCopy), g_sCustomMvMRevision);
     if (tanks > MVM_MAX_LIVE_TANKS)
     {
-        QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "Exceeded live tank limit (4).");
-        return Plugin_Stop;
+        QuarantineAndRestoreStock("Exceeded live tank limit (4).");
+        return Plugin_Continue;
     }
 
     if (GetEntityCount() >= MVM_MAX_ENTITIES)
     {
-        QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "Server entity limit exceeded.");
-        return Plugin_Stop;
+        QuarantineAndRestoreStock("Server entity limit exceeded.");
+        return Plugin_Continue;
     }
 
     if (IsMvMWaveRunning())
@@ -5118,8 +5113,8 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
             g_fCustomMvMWaveStartedAt = now;
         else if (now - g_fCustomMvMWaveStartedAt > MVM_WAVE_DEADLINE_SECONDS)
         {
-            QuarantineAndRestoreStock(g_iCustomMvMAckSeq, revCopy, "Wave runtime deadline exceeded.");
-            return Plugin_Stop;
+            QuarantineAndRestoreStock("Wave runtime deadline exceeded.");
+            return Plugin_Continue;
         }
     }
     else

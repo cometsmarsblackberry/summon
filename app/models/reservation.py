@@ -134,6 +134,9 @@ class Reservation(Base):
 
     # Per-reservation API key for plugin→backend communication
     plugin_api_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # Commands must remain newer than those seen by a running game server
+    # across web process restarts, including commands still in flight.
+    mvm_mission_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # MOTD page access token (unguessable URL)
     motd_token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)

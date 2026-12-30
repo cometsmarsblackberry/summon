@@ -8,17 +8,22 @@ import re
 import secrets
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sqlalchemy import func, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.config import get_settings
+from app.models.reservation import Reservation
 
 
 logger = logging.getLogger(__name__)
 
 REVISION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 ACTION_COOLDOWN_SECONDS = 10.0
+MAX_REVISIONS_PER_RESERVATION = 10
 
 
 @dataclass
@@ -196,8 +201,9 @@ def cooldown_remaining(reservation_number: int, now: float | None = None) -> flo
     return max(0.0, rem)
 
 
-def set_desired_action(
-    reservation_number: int,
+async def set_desired_action(
+    db: AsyncSession,
+    reservation: Reservation,
     *,
     action: str,
     map_name: str,
@@ -206,8 +212,16 @@ def set_desired_action(
     size_bytes: int = 0,
     now: float | None = None,
 ) -> DesiredMissionState:
-    state = get_or_create_state(reservation_number)
-    state.seq += 1
+    """Commit a new command number and any revision changes before publishing it."""
+    state = get_or_create_state(reservation.reservation_number)
+    seq = await db.scalar(
+        update(Reservation)
+        .where(Reservation.id == reservation.id)
+        .values(mvm_mission_seq=func.max(Reservation.mvm_mission_seq, state.mvm_ack_seq) + 1)
+        .returning(Reservation.mvm_mission_seq)
+    )
+    await db.commit()
+    state.seq = seq
     state.action = action
     state.map_name = map_name
     state.revision_id = revision_id if action in ("load", "replace") else None
@@ -221,7 +235,7 @@ def build_plugin_directive(reservation_number: int) -> dict | None:
     state = _states.get(reservation_number)
     if state is None or not state.action or state.seq <= 0:
         return None
-    if state.seq <= state.mvm_ack_seq and state.action == "restore":
+    if state.seq <= state.mvm_ack_seq:
         return None
     return {
         "seq": state.seq,
@@ -236,6 +250,8 @@ def build_plugin_directive(reservation_number: int) -> dict | None:
 def record_plugin_mvm_status(
     reservation_number: int,
     *,
+    last_issued_seq: int,
+    revision_status: str | None,
     reported_map: str | None,
     mvm_mode: bool | None,
     mvm_popfile: str | None,
@@ -261,10 +277,33 @@ def record_plugin_mvm_status(
             mvm_ack_seq,
         )
     )
-    if not has_any and reservation_number not in _states:
+    if not has_any:
         return None
 
     state = get_or_create_state(reservation_number)
+    # The plugin can have several reports in flight. A report predating the
+    # current action can request its directive but must not confirm or undo it.
+    status = (mvm_custom_status or "").strip().lower()
+    ack = mvm_ack_seq or 0
+    if ack < max(state.seq, state.mvm_ack_seq):
+        return None
+    # A quarantine may still need a restore directive after a restart.
+    if ack < last_issued_seq and status != "quarantined":
+        return None
+    # In-game switches do not advance the command counter. Consult the saved
+    # revision too, so a delayed active report cannot revive it after restart.
+    if status in ("selected", "active") and revision_status not in ("selected", "applied"):
+        return None
+    if status in ("selected", "active", "quarantined"):
+        if state.action == "restore" or (
+            state.revision_id and mvm_custom_revision != state.revision_id
+        ):
+            return None
+        if ack == state.mvm_ack_seq:
+            if state.mvm_custom_status in ("stock", "quarantined"):
+                return None
+            if state.mvm_custom_status == "active" and status == "selected":
+                return None
     if reported_map:
         state.reported_map = reported_map[:64]
     if mvm_mode is not None:
@@ -277,15 +316,11 @@ def record_plugin_mvm_status(
         state.mvm_max_waves = int(mvm_max_waves)
     if mvm_between_waves is not None:
         state.mvm_between_waves = bool(mvm_between_waves)
-    if mvm_custom_revision is not None:
-        rev = mvm_custom_revision.strip()
-        state.mvm_custom_revision = rev if is_valid_revision_id(rev) else None
-    if mvm_custom_status is not None:
-        st = mvm_custom_status.strip().lower()
-        if st in ("stock", "selected", "active", "failed", "quarantined"):
-            state.mvm_custom_status = st
-    if mvm_custom_error is not None:
-        state.mvm_custom_error = mvm_custom_error[:256] or None
+    if status in ("stock", "selected", "active", "failed", "quarantined"):
+        rev = (mvm_custom_revision or "").strip()
+        state.mvm_custom_revision = rev if status != "stock" and is_valid_revision_id(rev) else None
+        state.mvm_custom_status = status
+        state.mvm_custom_error = (mvm_custom_error or "")[:256] or None
     if mvm_ack_seq is not None and mvm_ack_seq >= 0:
         state.mvm_ack_seq = max(state.mvm_ack_seq, int(mvm_ack_seq))
     state.updated_at = datetime.now(timezone.utc).isoformat()

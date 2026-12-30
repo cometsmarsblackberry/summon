@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, File, HTTPException, BackgroundTasks, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.config import get_settings
 from app.database import get_db
@@ -43,6 +45,8 @@ from app.services.runtime import (
 )
 from app.i18n import t
 from app.services.failure_messages import public_failure_reason
+from app.services.mvm_missions import MAX_REVISIONS_PER_RESERVATION
+from app.services.mvm_popfile import MAX_UPLOAD_BYTES
 from app.utils.maps import is_valid_map_name
 
 
@@ -1105,7 +1109,7 @@ async def get_mvm_mission_status(
         select(MvMMissionRevision)
         .where(MvMMissionRevision.reservation_id == reservation.id)
         .order_by(MvMMissionRevision.id.desc())
-        .limit(10)
+        .limit(MAX_REVISIONS_PER_RESERVATION)
     )
     revisions = list(result.scalars().all())
 
@@ -1140,11 +1144,73 @@ async def get_mvm_mission_status(
     }
 
 
-@router.post("/{reservation_id}/mvm-mission/upload")
+async def _read_mvm_upload(request: Request) -> tuple[str, bytes]:
+    # FastAPI's File dependency would parse and spool the entire form before
+    # authentication. Bound the raw body first, including chunked requests.
+    body_limit = MAX_UPLOAD_BYTES + 8192  # Multipart headers and boundaries.
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            size = int(length)
+        except ValueError:
+            raise HTTPException(400, "Invalid Content-Length.") from None
+        if size < 0:
+            raise HTTPException(400, "Invalid Content-Length.")
+        if size > body_limit:
+            raise HTTPException(413, "Mission upload request is too large.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(415, "Expected a multipart file upload.")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > body_limit:
+            raise HTTPException(413, "Mission upload request is too large.")
+        body.extend(chunk)
+
+    async def bounded_body():
+        yield bytes(body)
+        yield b""
+
+    try:
+        form = await MultiPartParser(
+            request.headers, bounded_body(), max_files=1, max_fields=0
+        ).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(400, "Invalid multipart mission upload.") from None
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(422, "A mission file is required.")
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"Popfile exceeds the {MAX_UPLOAD_BYTES} byte upload limit.")
+        return (file.filename or "").strip(), raw
+    finally:
+        await form.close()
+
+
+@router.post(
+    "/{reservation_id}/mvm-mission/upload",
+    # The body is read explicitly after authorization, so declare the form
+    # here for OpenAPI clients.
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
+)
 async def upload_mvm_mission(
     reservation_id: int,
     request: Request,
-    file: UploadFile = File(...),
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1157,11 +1223,12 @@ async def upload_mvm_mission(
 
     from app.models.mvm_mission import MvMMissionRevision
     from app.services.mvm_missions import (
+        delete_revision_bytes,
         generate_revision_id,
         sanitize_display_label,
         store_revision_bytes,
     )
-    from app.services.mvm_popfile import MAX_UPLOAD_BYTES, is_approved_mvm_map, validate_popfile
+    from app.services.mvm_popfile import is_approved_mvm_map, validate_popfile
 
     real_map = _effective_mvm_map(reservation)
     if not is_approved_mvm_map(real_map):
@@ -1170,7 +1237,7 @@ async def upload_mvm_mission(
             detail=f"Custom MvM missions are not enabled for map '{real_map}'.",
         )
 
-    filename = (file.filename or "").strip()
+    filename, raw_bytes = await _read_mvm_upload(request)
     if not filename.lower().endswith(".pop"):
         return JSONResponse(
             status_code=422,
@@ -1188,22 +1255,6 @@ async def upload_mvm_mission(
             },
         )
 
-    # Read incrementally with hard byte cap before decoding or parsing.
-    chunks: list[bytes] = []
-    total_read = 0
-    while True:
-        chunk = await file.read(65536)
-        if not chunk:
-            break
-        total_read += len(chunk)
-        if total_read > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Popfile exceeds the {MAX_UPLOAD_BYTES} byte upload limit.",
-            )
-        chunks.append(chunk)
-    raw_bytes = b"".join(chunks)
-
     validation = validate_popfile(raw_bytes, real_map)
     if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
         return JSONResponse(
@@ -1216,7 +1267,6 @@ async def upload_mvm_mission(
 
     revision_id = generate_revision_id()
     display_label = sanitize_display_label(filename)
-    store_revision_bytes(reservation.id, revision_id, validation.canonical_bytes)
 
     rev = MvMMissionRevision(
         reservation_id=reservation.id,
@@ -1231,7 +1281,24 @@ async def upload_mvm_mission(
         status="uploaded",
     )
     db.add(rev)
-    await db.commit()
+    # Count after acquiring SQLite's write lock so simultaneous uploads
+    # cannot both claim the last slot. Only committed revisions count.
+    await db.flush()
+    count = await db.scalar(
+        select(func.count()).select_from(MvMMissionRevision)
+        .where(MvMMissionRevision.reservation_id == reservation.id)
+    )
+    if count > MAX_REVISIONS_PER_RESERVATION:
+        await db.rollback()
+        raise HTTPException(
+            429, f"Each reservation can upload up to {MAX_REVISIONS_PER_RESERVATION} missions."
+        )
+    store_revision_bytes(reservation_id, revision_id, validation.canonical_bytes)
+    try:
+        await db.commit()
+    except Exception:
+        delete_revision_bytes(reservation_id, revision_id)
+        raise
     await db.refresh(rev)
 
     logger.info(
@@ -1309,8 +1376,16 @@ async def _apply_mvm_mission_action(
     if read_revision_bytes(reservation.id, rev.revision_id) is None:
         raise HTTPException(status_code=404, detail="Stored mission file is unavailable.")
 
-    state = set_desired_action(
-        reservation.reservation_number,
+    # A quarantine may have arrived after the initial read.
+    selected = await db.execute(
+        update(MvMMissionRevision)
+        .where(MvMMissionRevision.id == rev.id, MvMMissionRevision.status != "quarantined")
+        .values(status="selected", selected_at=datetime.now(timezone.utc), failure_reason=None)
+    )
+    if not selected.rowcount:
+        raise HTTPException(409, "This mission revision is quarantined.")
+    state = await set_desired_action(
+        db, reservation,
         action=action,
         map_name=real_map,
         revision_id=rev.revision_id,
@@ -1319,10 +1394,6 @@ async def _apply_mvm_mission_action(
     )
     state.mvm_custom_status = "selected"
     state.mvm_custom_error = None
-    rev.status = "selected"
-    rev.selected_at = datetime.now(timezone.utc)
-    rev.failure_reason = None
-    await db.commit()
 
     await rcon_reservation_runtime(reservation, db, "sm_summon_mvm_sync")
     logger.info(
@@ -1396,13 +1467,11 @@ async def restore_stock_mvm_mission(
         )
 
     real_map = _effective_mvm_map(reservation)
-    state = set_desired_action(
-        reservation.reservation_number,
+    state = await set_desired_action(
+        db, reservation,
         action="restore",
         map_name=real_map,
     )
-    state.mvm_custom_status = "stock"
-    state.mvm_custom_error = None
 
     await rcon_reservation_runtime(reservation, db, "sm_summon_mvm_sync")
     logger.info(

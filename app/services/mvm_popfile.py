@@ -54,6 +54,7 @@ MAX_TOTAL_COUNT_PER_WAVESPAWN = 512
 MAX_TOTAL_COUNT_PER_WAVE = 2048
 MAX_TANKS_PER_WAVE = 12
 MAX_LIVE_TANKS = 4
+TF2_DEFAULT_MAX_ACTIVE = 999
 MAX_CURRENCY = 30_000
 MAX_HEALTH = 200_000
 MAX_TANK_SPEED = 300.0
@@ -2096,8 +2097,10 @@ def _validate_wavespawn_block(
                     field="Support",
                 )
                 continue
-            support_mode = low
-            out.append(_Node("Support", _format_support(val), child.line))
+            # TF2 enables support whenever the key is present, even for "0".
+            if low != "0":
+                support_mode = low
+                out.append(_Node("Support", _format_support(val), child.line))
         elif kl == "where":
             where_count += 1
             canon_spawn = map_profile.spawns_map.get(val.lower())
@@ -2268,7 +2271,7 @@ def _validate_wave_dependencies(
                     field=dep_field,
                 )
                 continue
-            if all(t.support_mode == "1" for t in targets):
+            if any(t.support_mode == "1" for t in targets):
                 errors.add(
                     info.line,
                     "dependency_on_infinite_support",
@@ -2324,36 +2327,37 @@ def _check_live_tank_bound(
     tanks = [i for i in infos if i.is_tank]
     if not tanks:
         return
-    # Group tanks by WaitForAllDead chains: tanks that strictly wait on a
-    # predecessor tank cannot overlap with it. As a conservative static check,
-    # compute max sum of concurrent tank capacities for tanks lacking a strict
-    # WaitForAllDead predecessor tank in the same wave.
-    name_to_tanks: dict[str, list[_WaveSpawnInfo]] = {}
-    for t in tanks:
-        if t.name:
-            name_to_tanks.setdefault(t.name.lower(), []).append(t)
+    by_name: dict[str, list[_WaveSpawnInfo]] = {}
+    for info in infos:
+        if info.name:
+            by_name.setdefault(info.name.lower(), []).append(info)
 
-    def waits_on_tank(t: _WaveSpawnInfo, seen: set[str]) -> set[str]:
-        ancestors: set[str] = set()
-        if not t.wait_for_all_dead:
-            return ancestors
-        dep = t.wait_for_all_dead.lower()
-        if dep in seen:
-            return ancestors
-        seen.add(dep)
-        for p in name_to_tanks.get(dep, ()):
-            ancestors.add(dep)
-            ancestors.update(waits_on_tank(p, seen))
-        return ancestors
+    def dead_before(tank: _WaveSpawnInfo) -> set[str]:
+        # Both waits inherit the prerequisites of earlier groups, including
+        # robots. Only WaitForAllDead guarantees the group itself is gone.
+        dead: set[str] = set()
+        visited: set[str] = set()
+        pending = [tank]
+        while pending:
+            spawn = pending.pop()
+            if spawn.wait_for_all_dead:
+                dead.add(spawn.wait_for_all_dead.lower())
+            for name in (spawn.wait_for_all_dead, spawn.wait_for_all_spawned):
+                if name and name.lower() not in visited:
+                    visited.add(name.lower())
+                    pending.extend(by_name.get(name.lower(), ()))
+        return dead
 
-    # Group by strict serialized ancestry: if every pair in a subset has no
-    # WaitForAllDead path between them, they could run concurrently.
     tank_ids = list(range(len(tanks)))
-    ancestors = [waits_on_tank(t, set()) for t in tanks]
-    caps = [
-        min(t.max_active if t.max_active is not None else t.spawn_count, t.total_count)
-        for t in tanks
-    ]
+    ancestors = [dead_before(t) for t in tanks]
+    # SpawnCount is the batch size. Without MaxActive, TF2 can keep every
+    # batch alive at once. Unlimited support can even outlive TotalCount.
+    caps = []
+    for tank in tanks:
+        cap = tank.max_active or TF2_DEFAULT_MAX_ACTIVE
+        if tank.support_mode != "1":
+            cap = min(cap, tank.total_count)
+        caps.append(cap)
 
     def can_overlap(a: int, b: int) -> bool:
         na = tanks[a].name.lower() if tanks[a].name else None

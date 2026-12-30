@@ -287,6 +287,60 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertTrue(any(e.code == "endless_wave" and e.wave == 1 for e in res.errors), res.errors)
 
+    def test_support_zero_is_absent_in_the_file_tf2_reads(self):
+        finite = validate_popfile(MINIMAL_DECOY_POP.encode(), "mvm_decoy")
+        explicit = MINIMAL_DECOY_POP.replace("TotalCount 8", "Support 0 TotalCount 8")
+        result = validate_popfile(explicit.encode(), "mvm_decoy")
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(result.canonical_bytes, finite.canonical_bytes)
+        self.assertNotIn(b"Support", result.canonical_bytes)
+
+    def test_dependency_waits_for_every_spawn_with_the_same_name(self):
+        mission = b"""WaveSchedule { Wave {
+            WaveSpawn { Name a Where spawnbot TotalCount 1 TFBot { Class Soldier } }
+            WaveSpawn { Name a Where spawnbot TotalCount 1 Support 1
+                        WaitBetweenSpawns 2 TFBot { Class Scout } }
+            WaveSpawn { WaitForAllDead a Where spawnbot TotalCount 1 TFBot { Class Pyro } }
+        } }"""
+        result = validate_popfile(mission, "mvm_decoy")
+        self.assertIn("dependency_on_infinite_support", [e.code for e in result.errors])
+        limited = validate_popfile(mission.replace(b"Support 1", b"Support Limited"), "mvm_decoy")
+        self.assertTrue(limited.ok, limited.errors)
+        self.assertIn(b'Support "Limited"', limited.canonical_bytes)
+
+    def test_tank_batches_can_overlap_without_max_active(self):
+        mission = b"""WaveSchedule { Wave {
+            WaveSpawn { TotalCount 5 SpawnCount 1 WaitBetweenSpawns 1
+                        Tank { Health 10000 Speed 75 StartingPathTrackNode boss_path_a1 } }
+        } }"""
+        result = validate_popfile(mission, "mvm_decoy")
+        self.assertIn("live_tank_limit_exceeded", [e.code for e in result.errors])
+        capped = validate_popfile(mission.replace(b"SpawnCount", b"MaxActive 4 SpawnCount"), "mvm_decoy")
+        self.assertTrue(capped.ok, capped.errors)
+        self.assertEqual(capped.summary.tank_count, 5)
+
+    def test_tank_dependencies_through_robot_groups(self):
+        mission = b"""WaveSchedule { Wave {
+            WaveSpawn { Name a TotalCount 3 Tank { StartingPathTrackNode boss_path_a1 } }
+            WaveSpawn { Name b WaitForAllDead a Where spawnbot TotalCount 1 TFBot { Class Scout } }
+            WaveSpawn { WaitForAllSpawned b TotalCount 4 Tank { StartingPathTrackNode boss_path_a1 } }
+        } }"""
+        serialized = validate_popfile(mission, "mvm_decoy")
+        self.assertTrue(serialized.ok, serialized.errors)
+        overlap = validate_popfile(mission.replace(b"WaitForAllDead", b"WaitForAllSpawned"), "mvm_decoy")
+        self.assertIn("live_tank_limit_exceeded", [e.code for e in overlap.errors])
+
+    def test_unlimited_support_tanks_need_a_live_cap(self):
+        mission = b"""WaveSchedule { Wave {
+            WaveSpawn { Where spawnbot TotalCount 1 TFBot { Class Scout } }
+            WaveSpawn { TotalCount 1 Support 1 WaitBetweenSpawns 2
+                        Tank { StartingPathTrackNode boss_path_a1 } }
+        } }"""
+        result = validate_popfile(mission, "mvm_decoy")
+        self.assertIn("live_tank_limit_exceeded", [e.code for e in result.errors])
+        capped = validate_popfile(mission.replace(b"Support", b"MaxActive 2 Support"), "mvm_decoy")
+        self.assertTrue(capped.ok, capped.errors)
+
     def test_rejects_forbidden_sigsegv_and_lua_blocks(self):
         for key in ("PointTemplates", "LuaScript", "PeriodicSpawn", "RandomPlacement", "ExtraSpawnPoint"):
             text = MINIMAL_DECOY_POP.replace(
@@ -352,7 +406,9 @@ class MvMPopfileValidatorTests(unittest.TestCase):
         self.assertEqual(res.errors[0].code, "max_depth_exceeded")
 
     def test_stock_vpk_clean_missions_pass_and_round_trip(self):
-        tf_dir = Path("/home/cometsmarsblackberry/Downloads/tf2-latest/5519848272713358729/tf")
+        if not os.getenv("TF2_DIR"):
+            self.skipTest("Set TF2_DIR to the game's tf directory to test stock missions")
+        tf_dir = Path(os.environ["TF2_DIR"])
         vpk_dir = tf_dir / "tf2_misc_dir.vpk"
         if not vpk_dir.is_file():
             self.skipTest("Local TF2 VPK not available")

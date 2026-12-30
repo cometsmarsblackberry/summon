@@ -2312,79 +2312,102 @@ async def update_players(
         from app.models.mvm_mission import MvMMissionRevision
         from app.services.mvm_missions import (
             build_plugin_directive,
+            get_mission_state,
             is_valid_revision_id,
             record_plugin_mvm_status,
             set_desired_action,
         )
 
+        reported_rev = (body.mvm_custom_revision or "").strip()
+        rev_row = None
+        if is_valid_revision_id(reported_rev):
+            rev_row = await db.scalar(
+                select(MvMMissionRevision).where(
+                    MvMMissionRevision.reservation_id == reservation.id,
+                    MvMMissionRevision.revision_id == reported_rev,
+                )
+            )
+
+        previous = get_mission_state(reservation_number)
+        was_stock = previous is not None and previous.mvm_custom_status == "stock"
         mvm_state = record_plugin_mvm_status(
             reservation_number,
+            last_issued_seq=reservation.mvm_mission_seq,
+            revision_status=rev_row.status if rev_row is not None else None,
             reported_map=body.map,
             mvm_mode=body.mvm_mode,
             mvm_popfile=body.mvm_popfile,
             mvm_wave=body.mvm_wave,
             mvm_max_waves=body.mvm_max_waves,
             mvm_between_waves=body.mvm_between_waves,
-            mvm_custom_revision=body.mvm_custom_revision,
+            mvm_custom_revision=reported_rev or None,
             mvm_custom_status=body.mvm_custom_status,
             mvm_custom_error=body.mvm_custom_error,
             mvm_ack_seq=body.mvm_ack_seq,
         )
         mvm_db_changed = False
+        restore_map = None
         if mvm_state is not None:
-            reported_rev = mvm_state.mvm_custom_revision
+            if mvm_state.mvm_ack_seq > reservation.mvm_mission_seq:
+                # Adopt the counter from a server already running at upgrade.
+                await db.execute(
+                    update(Reservation)
+                    .where(
+                        Reservation.id == reservation.id,
+                        Reservation.mvm_mission_seq < mvm_state.mvm_ack_seq,
+                    )
+                    .values(mvm_mission_seq=mvm_state.mvm_ack_seq)
+                )
+                mvm_db_changed = True
             reported_map = (body.map or reservation.current_map or "").strip().lower()
             if (
                 mvm_state.mvm_custom_status == "active"
-                and reported_rev
-                and is_valid_revision_id(reported_rev)
+                and rev_row is not None
+                and rev_row.status == "selected"
                 and mvm_state.mvm_popfile == f"{reported_map}_summon_{reported_rev}"
                 and (mvm_state.mvm_max_waves or 0) > 0
             ):
-                rev_row = (await db.execute(
-                    select(MvMMissionRevision).where(
-                        MvMMissionRevision.reservation_id == reservation.id,
-                        MvMMissionRevision.revision_id == reported_rev,
+                # A concurrent quarantine can commit after the initial read.
+                result = await db.execute(
+                    update(MvMMissionRevision)
+                    .where(
+                        MvMMissionRevision.id == rev_row.id,
+                        MvMMissionRevision.status == "selected",
                     )
-                )).scalar_one_or_none()
-                if rev_row is not None and rev_row.status != "applied":
-                    rev_row.status = "applied"
-                    rev_row.applied_at = now
-                    rev_row.failure_reason = None
-                    mvm_db_changed = True
-            elif mvm_state.mvm_custom_status == "quarantined" and reported_rev:
-                rev_row = (await db.execute(
-                    select(MvMMissionRevision).where(
-                        MvMMissionRevision.reservation_id == reservation.id,
-                        MvMMissionRevision.revision_id == reported_rev,
-                    )
-                )).scalar_one_or_none()
+                    .values(status="applied", applied_at=now, failure_reason=None)
+                )
+                mvm_db_changed |= bool(result.rowcount)
+            elif mvm_state.mvm_custom_status == "quarantined" and mvm_state.mvm_custom_revision:
                 if rev_row is not None and rev_row.status != "quarantined":
                     rev_row.status = "quarantined"
                     rev_row.failure_reason = (mvm_state.mvm_custom_error or "Mission quarantined")[:256]
                     mvm_db_changed = True
-                if mvm_state.action != "restore":
-                    set_desired_action(
-                        reservation_number,
-                        action="restore",
-                        map_name=reported_map,
-                        now=0.0,
+                if mvm_state.action != "restore" and mvm_state.mvm_ack_seq >= mvm_state.seq:
+                    restore_map = reported_map
+            elif mvm_state.mvm_custom_status == "stock" and (
+                mvm_state.action or (not was_stock and mvm_state.mvm_ack_seq > 0)
+            ):
+                # The owner or a vote can switch missions in game without a
+                # website restore. Retire the acknowledged selection either way.
+                mvm_state.action = None
+                mvm_state.revision_id = None
+                result = await db.execute(
+                    update(MvMMissionRevision)
+                    .where(
+                        MvMMissionRevision.reservation_id == reservation.id,
+                        MvMMissionRevision.status.in_(("selected", "applied")),
                     )
-            elif mvm_state.mvm_custom_status == "stock" and mvm_state.action == "restore":
-                if mvm_state.mvm_ack_seq >= mvm_state.seq:
-                    applied_rows = (await db.execute(
-                        select(MvMMissionRevision).where(
-                            MvMMissionRevision.reservation_id == reservation.id,
-                            MvMMissionRevision.status.in_(("selected", "applied")),
-                        )
-                    )).scalars().all()
-                    for row in applied_rows:
-                        row.status = "restored"
-                        mvm_db_changed = True
+                    .values(status="restored")
+                )
+                mvm_db_changed |= bool(result.rowcount)
 
         # Periodic updates arrive every ten seconds. Avoid an unnecessary
         # transaction commit when none of the persisted state changed.
-        if (
+        if restore_map is not None:
+            await set_desired_action(
+                db, reservation, action="restore", map_name=restore_map, now=0.0,
+            )
+        elif (
             changed
             or server_state_changed
             or passwords_changed
