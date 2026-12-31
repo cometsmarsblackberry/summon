@@ -281,7 +281,7 @@ int g_iCustomMvMDownloadGen = 0;
 char g_sCustomMvMError[256];
 // The last mission that could not be loaded. Reported in place of the above,
 // which stays with the mission that is still playing.
-char g_sCustomMvMFailedStatus[16];
+bool g_bCustomMvMLoadFailed = false;
 char g_sCustomMvMFailedRevision[32];
 char g_sCustomMvMFailedError[256];
 Handle g_hCustomMvMVerifyTimer = INVALID_HANDLE;
@@ -755,8 +755,8 @@ void SendPlayerUpdate()
         body.SetInt("mvm_max_waves", GetMvMWaveTotal());
         body.SetBool("mvm_between_waves", !IsMvMWaveRunning());
     }
-    if (g_sCustomMvMFailedStatus[0] != '\0')
-        AddCustomMvMToPlayerUpdate(body, g_sCustomMvMFailedRevision, g_sCustomMvMFailedStatus, g_sCustomMvMFailedError);
+    if (g_bCustomMvMLoadFailed)
+        AddCustomMvMToPlayerUpdate(body, g_sCustomMvMFailedRevision, "failed", g_sCustomMvMFailedError);
     else
         AddCustomMvMToPlayerUpdate(body, g_sCustomMvMRevision, g_sCustomMvMStatus, g_sCustomMvMError);
     body.SetInt("mvm_ack_seq", g_iCustomMvMAckSeq);
@@ -5253,7 +5253,7 @@ void ResetCustomMvMState(bool keepQuarantine = false)
         g_sCustomMvMRevision[0] = '\0';
         strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "stock");
         g_sCustomMvMError[0] = '\0';
-        g_sCustomMvMFailedStatus[0] = '\0';
+        g_bCustomMvMLoadFailed = false;
     }
 }
 
@@ -5291,7 +5291,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (!IsMannVsMachine() || GetMvMResource() == -1)
     {
-        FailCustomMvMMission(seq, name, "", "failed", "Server is not currently running a Mann vs. Machine map.");
+        FailCustomMvMMission(seq, name, "", "Server is not currently running a Mann vs. Machine map.");
         return;
     }
 
@@ -5299,13 +5299,13 @@ void HandleCustomMvMDirective(JSONObject directive)
     GetCurrentMap(realMap, sizeof(realMap));
     if (!StrEqual(realMap, targetMap, false))
     {
-        FailCustomMvMMission(seq, name, "", "failed", "Server map does not match the selected mission map.");
+        FailCustomMvMMission(seq, name, "", "Server map does not match the selected mission map.");
         return;
     }
 
     if (StrEqual(action, "load") && IsMvMWaveRunning())
     {
-        FailCustomMvMMission(seq, name, "", "failed", "A wave is running. Press Load again on the reservation page to stop it.");
+        FailCustomMvMMission(seq, name, "", "A wave is running. Press Load again on the reservation page to stop it.");
         return;
     }
 
@@ -5313,7 +5313,7 @@ void HandleCustomMvMDirective(JSONObject directive)
     char sha256[65];
     if (!directive.HasKey("revision_id") || !directive.HasKey("sha256") || !directive.HasKey("size_bytes"))
     {
-        FailCustomMvMMission(seq, name, "", "failed", "Incomplete mission directive from backend.");
+        FailCustomMvMMission(seq, name, "", "Incomplete mission directive from backend.");
         return;
     }
     directive.GetString("revision_id", revId, sizeof(revId));
@@ -5322,7 +5322,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (!IsHexRevisionId(revId) || expectedSize <= 0 || expectedSize > MVM_MAX_POPFILE_BYTES || strlen(sha256) != 64)
     {
-        FailCustomMvMMission(seq, name, revId, "quarantined", "Invalid revision metadata from backend.");
+        FailCustomMvMMission(seq, name, revId, "Invalid revision metadata from backend.");
         return;
     }
 
@@ -5386,7 +5386,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (strlen(error) > 0 || status != HTTPStatus_OK)
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "failed", strlen(error) > 0 ? error : "Backend refused mission download.");
+        FailCustomMvMMission(seq, name, revId, strlen(error) > 0 ? error : "Backend refused mission download.");
         return;
     }
 
@@ -5394,7 +5394,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (actualSize != expectedSize || actualSize <= 0 || actualSize > MVM_MAX_POPFILE_BYTES)
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "quarantined", "Downloaded mission size verification failed.");
+        FailCustomMvMMission(seq, name, revId, "Downloaded mission size verification failed.");
         return;
     }
 
@@ -5402,7 +5402,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!ComputeFileSHA256(tmpPath, actualSha, sizeof(actualSha)) || !StrEqual(actualSha, expectedSha, false))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "quarantined", "Downloaded mission SHA-256 digest mismatch.");
+        FailCustomMvMMission(seq, name, revId, "Downloaded mission SHA-256 digest mismatch.");
         return;
     }
 
@@ -5417,14 +5417,14 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!StrEqual(realMap, expectedMap, false))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "failed", "Map changed before the custom mission finished downloading.");
+        FailCustomMvMMission(seq, name, revId, "Map changed before the custom mission finished downloading.");
         return;
     }
 
     if (!isReplace && IsMvMWaveRunning())
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "failed", "A wave started before the mission was downloaded. Press Load again on the reservation page to stop it.");
+        FailCustomMvMMission(seq, name, revId, "A wave started before the mission was downloaded. Press Load again on the reservation page to stop it.");
         return;
     }
 
@@ -5440,7 +5440,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!RenameFile(finalPath, tmpPath))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, name, revId, "failed", "Could not atomically stage custom mission file.");
+        FailCustomMvMMission(seq, name, revId, "Could not atomically stage custom mission file.");
         return;
     }
 
@@ -5457,7 +5457,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     strcopy(g_sCustomMvMName, sizeof(g_sCustomMvMName), name);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
     g_sCustomMvMError[0] = '\0';
-    g_sCustomMvMFailedStatus[0] = '\0';
+    g_bCustomMvMLoadFailed = false;
     g_iCustomMvMAckSeq = seq;
 
     ServerCommand("tf_mvm_popfile \"%s\"", finalName);
@@ -5539,7 +5539,7 @@ void ActivateVerifiedCustomMvM(int totalWaves)
     g_bCustomMvMActive = true;
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "active");
     g_sCustomMvMError[0] = '\0';
-    g_sCustomMvMFailedStatus[0] = '\0';
+    g_bCustomMvMLoadFailed = false;
 
     if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
@@ -5553,12 +5553,14 @@ void ActivateVerifiedCustomMvM(int totalWaves)
     SendPlayerUpdate();
 }
 
-// name is the mission that failed to load. An earlier one can still be playing.
-void FailCustomMvMMission(int seq, const char[] name, const char[] revId, const char[] statusValue, const char[] reason)
+// name is the mission that failed to load. An earlier one can still be playing,
+// so this must not report a quarantine, which makes the backend restore the
+// stock mission. Only missions that TF2 could not run are quarantined.
+void FailCustomMvMMission(int seq, const char[] name, const char[] revId, const char[] reason)
 {
     g_iCustomMvMAckSeq = seq;
+    g_bCustomMvMLoadFailed = true;
     strcopy(g_sCustomMvMFailedRevision, sizeof(g_sCustomMvMFailedRevision), revId);
-    strcopy(g_sCustomMvMFailedStatus, sizeof(g_sCustomMvMFailedStatus), statusValue);
     strcopy(g_sCustomMvMFailedError, sizeof(g_sCustomMvMFailedError), reason);
     if (name[0] != '\0')
         AnnounceMvM(0, "Custom mission error (%s): %s", name, reason);
@@ -5571,7 +5573,7 @@ void QuarantineAndRestoreStock(const char[] reason)
 {
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "quarantined");
     strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
-    g_sCustomMvMFailedStatus[0] = '\0';
+    g_bCustomMvMLoadFailed = false;
     if (g_sCustomMvMName[0] != '\0')
         AnnounceMvM(0, "Custom mission quarantined: %s (%s). Restoring stock mission.", g_sCustomMvMName, reason);
     else

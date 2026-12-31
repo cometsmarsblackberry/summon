@@ -213,7 +213,7 @@ class MvMPluginTests(unittest.TestCase):
         self.wait_for(3, "active")
         self.wait_for_message("Loaded custom mission (1 wave).")
         self.command(4, "load", sha256="0" * 64)
-        self.wait_for(4, "quarantined")
+        self.wait_for(4, "failed")
         self.wait_for_message("Custom mission error: Downloaded mission SHA-256")
         # Names too long for a chat line are cut between characters.
         self.command(5, "load", name="ミ" * 100)
@@ -224,16 +224,19 @@ class MvMPluginTests(unittest.TestCase):
         playing = f"mvm_decoy_summon_{1:016x}"
         self.command(1, "load")
         self.wait_for(1, "active")
-        # One failure reports no revision, the other its own.
         self.command(2, "load", map="mvm_coaltown")
         self.assertNotIn("mvm_custom_revision", self.wait_for(2, "failed", playing))
-        self.command(3, "load", sha256="0" * 64)
-        report = self.wait_for(3, "quarantined", playing)
-        self.assertEqual(report["mvm_custom_revision"], f"{3:016x}")
+        # A bad download is no quarantine, which would end the mission being played.
+        for seq, fields in enumerate(
+            ({"sha256": "0" * 64}, {"size_bytes": len(self.pop) - 1}, {"sha256": "0"}), 3
+        ):
+            self.command(seq, "load", **fields)
+            report = self.wait_for(seq, "failed", playing)
+            self.assertEqual(report["mvm_custom_revision"], f"{seq:016x}")
         self.check_guard(True)
 
         self.switch_to_unexpected_file(1)
-        report = self.wait_for(3, "quarantined", "mvm_decoy")
+        report = self.wait_for(5, "quarantined", "mvm_decoy")
         self.assertEqual(report["mvm_custom_revision"], f"{1:016x}")
         self.assertIn("unexpected", report["mvm_custom_error"])
         self.check_guard(False)

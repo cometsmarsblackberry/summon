@@ -479,8 +479,8 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
 
         def fail():
             seq = self._action("load", other).json()["seq"]
-            # The error belongs to the mission that was asked for.
-            self._heartbeat("failed", seq, error="A wave is running.")
+            # The error belongs to the mission that was asked for. The other plays on.
+            self.assertIsNone(self._heartbeat("failed", seq, error="A wave is running."))
             live = self.client.get(self.path).json()["live"]
             self.assertEqual((live["status"], live["desired_revision"]), ("failed", other))
             return seq
