@@ -46,7 +46,7 @@ from app.services.runtime import (
 from app.i18n import t
 from app.services.failure_messages import public_failure_reason
 from app.services.mvm_missions import MAX_REVISIONS_PER_RESERVATION
-from app.services.mvm_popfile import MAX_UPLOAD_BYTES
+from app.services.mvm_popfile import MAX_LIBRARIES, MAX_UPLOAD_BYTES
 from app.utils.maps import is_valid_map_name
 
 
@@ -1150,10 +1150,13 @@ async def get_mvm_mission_status(
     }
 
 
-async def _read_mvm_upload(request: Request) -> tuple[str, bytes, tuple[str, bytes] | None]:
+_mvm_validation_lock = asyncio.Lock()
+
+
+async def _read_mvm_upload(request: Request) -> tuple[str, bytes, list[tuple[str, bytes]]]:
     # FastAPI's File dependency would parse and spool the entire form before
     # authentication. Bound the raw body first, including chunked requests.
-    body_limit = MAX_UPLOAD_BYTES + 8192  # Multipart headers and boundaries.
+    body_limit = MAX_UPLOAD_BYTES + 16384  # Multipart headers and boundaries.
     length = request.headers.get("content-length")
     if length is not None:
         try:
@@ -1179,24 +1182,24 @@ async def _read_mvm_upload(request: Request) -> tuple[str, bytes, tuple[str, byt
 
     try:
         form = await MultiPartParser(
-            request.headers, bounded_body(), max_files=2, max_fields=0
+            request.headers, bounded_body(), max_files=1 + MAX_LIBRARIES, max_fields=0
         ).parse()
     except (MultiPartException, ValueError):
         raise HTTPException(400, "Invalid multipart mission upload.") from None
     try:
-        if len(form.multi_items()) != len(form) or set(form) - {"file", "templates"}:
-            raise HTTPException(400, "Expected one mission and at most one template file.")
+        if len(form.getlist("file")) > 1 or set(form) - {"file", "templates"}:
+            raise HTTPException(400, "Expected one mission and its template files.")
         file = form.get("file")
         if not isinstance(file, UploadFile):
             raise HTTPException(422, "A mission file is required.")
         raw = await file.read(MAX_UPLOAD_BYTES + 1)
-        companion = form.get("templates")
-        library = None
-        if isinstance(companion, UploadFile):
-            library = (companion.filename or "", await companion.read(MAX_UPLOAD_BYTES + 1))
-        if len(raw) + (len(library[1]) if library else 0) > MAX_UPLOAD_BYTES:
+        libraries = [
+            (part.filename or "", await part.read(MAX_UPLOAD_BYTES + 1))
+            for part in form.getlist("templates") if isinstance(part, UploadFile)
+        ]
+        if len(raw) + sum(len(data) for _, data in libraries) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, f"Combined popfiles exceed the {MAX_UPLOAD_BYTES} byte upload limit.")
-        return (file.filename or "").strip(), raw, library
+        return (file.filename or "").strip(), raw, libraries
     finally:
         await form.close()
 
@@ -1215,8 +1218,12 @@ async def _read_mvm_upload(request: Request) -> tuple[str, bytes, tuple[str, byt
                         "required": ["file"],
                         "properties": {
                             "file": {"type": "string", "format": "binary"},
-                            "templates": {"type": "string", "format": "binary",
-                                          "description": "Optional .pop template file referenced by #base"},
+                            "templates": {
+                                "type": "array",
+                                "maxItems": MAX_LIBRARIES,
+                                "items": {"type": "string", "format": "binary"},
+                                "description": "Optional .pop template files referenced by #base",
+                            },
                         },
                     }
                 }
@@ -1230,7 +1237,7 @@ async def upload_mvm_mission(
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Upload, strictly validate, canonicalize, and privately store one .pop revision."""
+    """Upload, repair where needed, and privately store one .pop revision."""
     _require_same_origin_csrf(request)
     reservation = _active_command_reservation_or_error(
         user, await get_reservation_by_id(reservation_id, db)
@@ -1253,7 +1260,7 @@ async def upload_mvm_mission(
             detail=f"Custom MvM missions are not enabled for map '{real_map}'.",
         )
 
-    filename, raw_bytes, library = await _read_mvm_upload(request)
+    filename, raw_bytes, libraries = await _read_mvm_upload(request)
     if not filename.lower().endswith(".pop"):
         return JSONResponse(
             status_code=422,
@@ -1272,7 +1279,9 @@ async def upload_mvm_mission(
             },
         )
 
-    validation = validate_popfile(raw_bytes, real_map, library=library)
+    # Large missions take a while. Keep other requests responsive meanwhile.
+    async with _mvm_validation_lock:
+        validation = await asyncio.to_thread(validate_popfile, raw_bytes, real_map, libraries=libraries)
     warnings = [warning.to_dict() for warning in validation.warnings]
     if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
         return JSONResponse(

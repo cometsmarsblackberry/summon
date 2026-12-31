@@ -149,11 +149,10 @@ class MvMPluginTests(unittest.TestCase):
             }
         }"""
         library = b"WaveSchedule { Templates { Runner { Class Scout ClassIcon custom_runner } } }"
-        result = validate_popfile(mission, "mvm_decoy", library=("custom_robots.pop", library))
+        result = validate_popfile(mission, "mvm_decoy", libraries=[("custom_robots.pop", library)])
         self.assertTrue(result.ok, result.errors)
         self.pop = result.canonical_bytes
         self.assertNotIn(b"#base", self.pop)
-        self.assertIn(b'MaxActive "4"', self.pop)
         (self.dir / "mission.pop").write_bytes(self.pop)
         self.command(1, "load")
         self.wait_for(1, "active")

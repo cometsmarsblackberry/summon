@@ -107,11 +107,9 @@
 #define MVM_DESTROY_DAMAGE 10000000
 // Custom MvM mission limits and paths (relative to tf/).
 #define MVM_MAX_INVADERS 22
-#define MVM_MAX_POPFILE_BYTES 262144
-#define MVM_MAX_LIVE_TANKS 4
+#define MVM_MAX_POPFILE_BYTES 1048576
+// TF2 crashes at 2048.
 #define MVM_MAX_ENTITIES 1900
-#define MVM_MAX_SPAWNS_PER_10S 80
-#define MVM_WAVE_DEADLINE_SECONDS 1200.0
 #define MVM_REV_ID_LEN 16
 #define MVM_POP_DIR "scripts/population"
 #define MVM_FETCH_TIMEOUT 30
@@ -268,10 +266,6 @@ int g_iCustomMvMDownloadGen = 0;
 char g_sCustomMvMError[256];
 Handle g_hCustomMvMVerifyTimer = INVALID_HANDLE;
 Handle g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
-float g_fCustomMvMWaveStartedAt = 0.0;
-float g_fCustomMvMSpawnTimes[MVM_MAX_SPAWNS_PER_10S + 16];
-int g_iCustomMvMSpawnHead = 0;
-int g_iCustomMvMSpawnCount = 0;
 
 public Plugin myinfo = {
     name = PLUGIN_NAME,
@@ -4659,11 +4653,6 @@ public void Event_MvMPlayerSpawn(Event event, const char[] name, bool dontBroadc
     int client = GetClientOfUserId(event.GetInt("userid"));
     if (g_iMvMRefundClient != 0 && client == g_iMvMRefundClient)
         g_bMvMRefunded = true;
-    if (g_bCustomMvMActive && client > 0 && IsClientInGame(client)
-        && IsFakeClient(client) && GetClientTeam(client) == TF_TEAM_BLUE)
-    {
-        RecordCustomMvMBotSpawn();
-    }
 }
 
 // ============================================================================
@@ -5097,9 +5086,6 @@ void ResetCustomMvMState(bool keepQuarantine = false)
         g_iCustomMvMAckSeq = g_iCustomMvMRestoreSeq;
     g_iCustomMvMRestoreSeq = -1;
     g_sCustomMvMExpectedName[0] = '\0';
-    g_fCustomMvMWaveStartedAt = 0.0;
-    g_iCustomMvMSpawnHead = 0;
-    g_iCustomMvMSpawnCount = 0;
     if (!keepQuarantine)
     {
         g_sCustomMvMRevision[0] = '\0';
@@ -5384,9 +5370,6 @@ void ActivateVerifiedCustomMvM(int totalWaves)
     g_bCustomMvMActive = true;
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "active");
     g_sCustomMvMError[0] = '\0';
-    g_fCustomMvMWaveStartedAt = 0.0;
-    g_iCustomMvMSpawnHead = 0;
-    g_iCustomMvMSpawnCount = 0;
 
     if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
@@ -5443,25 +5426,6 @@ void RestoreStockMvMMission(int seq)
         ServerCommand("tf_mvm_popfile \"%s\"", realMap);
     if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
-}
-
-void RecordCustomMvMBotSpawn()
-{
-    float now = GetEngineTime();
-    int cap = sizeof(g_fCustomMvMSpawnTimes);
-    g_fCustomMvMSpawnTimes[g_iCustomMvMSpawnHead] = now;
-    g_iCustomMvMSpawnHead = (g_iCustomMvMSpawnHead + 1) % cap;
-    if (g_iCustomMvMSpawnCount < cap)
-        g_iCustomMvMSpawnCount++;
-
-    int recent = 0;
-    for (int i = 0; i < g_iCustomMvMSpawnCount; i++)
-    {
-        if (now - g_fCustomMvMSpawnTimes[i] <= 10.0)
-            recent++;
-    }
-    if (recent > MVM_MAX_SPAWNS_PER_10S)
-        QuarantineAndRestoreStock("Exceeded robot spawn rate limit.");
 }
 
 public Action Timer_CustomMvMWatchdog(Handle timer)
@@ -5527,37 +5491,9 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
     if (g_cvMvMMaxInvaders != null && g_cvMvMMaxInvaders.IntValue != MVM_MAX_INVADERS)
         g_cvMvMMaxInvaders.SetInt(MVM_MAX_INVADERS);
 
-    int tanks = 0;
-    int entity = -1;
-    while ((entity = FindEntityByClassname(entity, "tank_boss")) != -1)
-        tanks++;
-
-    if (tanks > MVM_MAX_LIVE_TANKS)
-    {
-        QuarantineAndRestoreStock("Exceeded live tank limit (4).");
-        return Plugin_Continue;
-    }
-
     if (GetEntityCount() >= MVM_MAX_ENTITIES)
     {
         QuarantineAndRestoreStock("Server entity limit exceeded.");
-        return Plugin_Continue;
-    }
-
-    if (IsMvMWaveRunning())
-    {
-        float now = GetEngineTime();
-        if (g_fCustomMvMWaveStartedAt <= 0.0)
-            g_fCustomMvMWaveStartedAt = now;
-        else if (now - g_fCustomMvMWaveStartedAt > MVM_WAVE_DEADLINE_SECONDS)
-        {
-            QuarantineAndRestoreStock("Wave runtime deadline exceeded.");
-            return Plugin_Continue;
-        }
-    }
-    else
-    {
-        g_fCustomMvMWaveStartedAt = 0.0;
     }
 
     return Plugin_Continue;
@@ -5683,7 +5619,7 @@ bool ComputeFileSHA256(const char[] path, char[] hexOut, int hexSize)
     while (blockLen < 56)
         block[blockLen++] = 0;
 
-    // File size is capped at 256 KiB, so bit length fits safely in 32 bits.
+    // File size is capped at 1 MiB, so bit length fits safely in 32 bits.
     int bitLen = totalBytes * 8;
     block[56] = 0;
     block[57] = 0;

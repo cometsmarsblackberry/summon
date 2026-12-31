@@ -1743,8 +1743,7 @@
                     try {
                         const form = new FormData();
                         form.append('file', this.mvmFile);
-                        const library = this.$refs.mvmTemplates.files?.[0];
-                        if (library) form.append('templates', library);
+                        for (const library of this.$refs.mvmTemplates.files) form.append('templates', library);
                         const resp = await fetch('/api/reservations/{{ reservation.id }}/mvm-mission/upload', {
                             method: 'POST',
                             headers: { 'X-Requested-With': 'Summon' },
@@ -1828,7 +1827,7 @@
                         class="text-xs text-slate-600 file:mr-2 file:rounded file:border file:border-slate-200 file:bg-white file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-50">
                     <label class="flex flex-col gap-1 text-xs text-slate-600" x-show="mvmFile" x-cloak>
                         {{ _('status.mvm_templates') }}
-                        <input type="file" x-ref="mvmTemplates" accept=".pop,text/plain" :disabled="mvmUploading"
+                        <input type="file" multiple x-ref="mvmTemplates" accept=".pop,text/plain" :disabled="mvmUploading"
                             class="text-xs file:mr-2 file:rounded file:border file:border-slate-200 file:bg-white file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-slate-700 hover:file:bg-slate-50">
                     </label>
                     <button type="button" @click="uploadPopfile()" :disabled="!mvmFile || mvmUploading || !mvmEligible"

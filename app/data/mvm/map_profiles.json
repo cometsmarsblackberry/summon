@@ -171,12 +171,17 @@
       {
         "action": "Trigger",
         "event": "StartWaveOutput",
+        "target": "wave_start_relay"
+      },
+      {
+        "action": "Trigger",
+        "event": "StartWaveOutput",
         "target": "wave_start_relay_666"
       }
     ],
     "bsp_sha256": "a074ad8a3a2273f4cd19d95d457f10433914a06bfa4702f8595fb988dceaae4f",
     "default_done_relay": "wave_finished_relay",
-    "default_start_relay": "wave_start_relay_666",
+    "default_start_relay": "wave_start_relay",
     "default_tank_path": "boss_path_1",
     "spawns": [
       "spawnbot",

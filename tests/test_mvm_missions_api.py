@@ -18,7 +18,7 @@ from app.models.reservation import Reservation, ReservationStatus, RuntimeKind
 from app.models.user import User
 from app.routers import auth, internal, reservations
 from app.services import mvm_missions
-from app.services.mvm_popfile import MAX_UPLOAD_BYTES
+from app.services.mvm_popfile import MAX_LIBRARIES, MAX_UPLOAD_BYTES
 from tests.test_mvm_popfile import MINIMAL_DECOY_POP
 
 
@@ -139,19 +139,18 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         return response.json()["mvm_mission"]
 
     async def test_revision_warnings_survive_refresh_and_require_confirmation(self):
-        raw = MINIMAL_DECOY_POP.replace("Class Scout", "Class Scout ClassIcon scout_bat_giant")
+        raw = MINIMAL_DECOY_POP.replace("Class Scout", "Class Scout CustomKey custom_value")
         upload = self._upload(raw.encode()).json()
         revision = upload["revision"]
         self.assertTrue(revision["requires_confirmation"])
         self.assertEqual(upload["warnings"], revision["warnings"])
         warning, = upload["warnings"]
-        self.assertEqual(warning["code"], "class_icon_replaced")
+        self.assertEqual(warning["code"], "unknown_key")
         self.assertEqual(warning["wave"], 1)
         self.assertTrue(warning["requires_confirmation"])
         rev_id = revision["revision_id"]
         stored = mvm_missions.read_revision_bytes(self.res_id, rev_id)
-        self.assertIn(b'ClassIcon "scout_bat"', stored)
-        self.assertNotIn(b"scout_bat_giant", stored)
+        self.assertNotIn(b"CustomKey", stored)
         mvm_missions.clear_mission_state(77)
         self.assertEqual(self.client.get(self.path).json()["revisions"][0], revision)
         for action in ("load", "replace"):
@@ -179,29 +178,58 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upload("other.pop", library).status_code, 422)
         self.assertEqual(upload("robots.pop", library.ljust(MAX_UPLOAD_BYTES)).status_code, 413)
         self.assertEqual(upload("robots.pop", b"#include other.pop\n" + library).status_code, 422)
-        for field in ("file", "other"):
+        too_many = [("file", ("mission.pop", mission))] + [
+            ("templates", (f"robots{i}.pop", library)) for i in range(MAX_LIBRARIES + 1)
+        ]
+        for field in ("file", "other", None):
             duplicate = self.client.post(
                 self.path + "/upload", headers=self._csrf_headers(),
-                files=[("file", ("mission.pop", mission)), (field, ("robots.pop", library))],
+                files=too_many if field is None else [
+                    ("file", ("mission.pop", mission)), (field, ("robots.pop", library)),
+                ],
             )
             self.assertEqual(duplicate.status_code, 400)
         self.assertFalse(self.missions_dir.exists())
         response = upload("Robots.pop", library)
         self.assertEqual(response.status_code, 200, response.text)
         revision = response.json()["revision"]
-        self.assertTrue(revision["requires_confirmation"])
+        self.assertFalse(revision["requires_confirmation"])
         self.assertEqual({w["code"] for w in revision["warnings"]}, {"templates_imported", "class_icon_fallback"})
         stored = mvm_missions.read_revision_bytes(self.res_id, revision["revision_id"])
         self.assertNotIn(b"#base", stored)
         self.assertNotIn(b"custom_runner", stored)
         self.assertIn(b'Class "Scout"', stored)
-        self.assertEqual(self._action("load", revision["revision_id"]).status_code, 409)
+        self.assertEqual(self._action("load", revision["revision_id"]).status_code, 200)
+
+    async def test_upload_with_several_companions(self):
+        mission = b"""#base robots.pop
+        #base giants.pop
+        WaveSchedule { Wave {
+            WaveSpawn { Where spawnbot TotalCount 1 TFBot { Template Runner } }
+            WaveSpawn { Where spawnbot TotalCount 1 TFBot { Template Giant } }
+        } }"""
+        library = b"WaveSchedule { Templates { %s { Class %s } } }"
+        response = self.client.post(
+            self.path + "/upload", headers=self._csrf_headers(),
+            files=[
+                ("file", ("mission.pop", mission)),
+                ("templates", ("robots.pop", library % (b"Runner", b"Scout"))),
+                ("templates", ("giants.pop", library % (b"Giant", b"Heavy"))),
+            ],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        revision = response.json()["revision"]
+        self.assertFalse(revision["requires_confirmation"])
+        stored = mvm_missions.read_revision_bytes(self.res_id, revision["revision_id"])
+        self.assertIn(b'Class "Scout"', stored)
+        self.assertIn(b'Class "Heavy"', stored)
 
     async def test_informational_warning_and_rejected_upload(self):
-        raw = MINIMAL_DECOY_POP.replace("WaveSchedule", "population")
-        invalid = self._upload(raw.replace("TotalCount 8", "TotalCount 0").encode())
+        raw = MINIMAL_DECOY_POP.replace('"fire rate bonus"', '"made up attribute"')
+        invalid = self._upload(raw.replace("TotalCount 8", "TotalCount nan").encode())
         self.assertEqual(invalid.status_code, 422)
-        self.assertEqual(invalid.json()["warnings"][0]["code"], "population_root_normalized")
+        self.assertEqual(invalid.json()["errors"][0]["code"], "non_finite_number")
+        self.assertEqual(invalid.json()["warnings"][0]["code"], "unknown_attribute")
         self.assertEqual(self.client.get(self.path).json()["revisions"], [])
         revision = self._upload(raw.encode()).json()["revision"]
         self.assertFalse(revision["requires_confirmation"])
@@ -310,7 +338,7 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
 
             async def chunks():
                 yield b"x" * MAX_UPLOAD_BYTES
-                yield b"x" * 16384
+                yield b"x" * 16385
                 self.fail("Oversize stream was not stopped")
 
             async with httpx.AsyncClient(

@@ -1,191 +1,262 @@
-import unittest
+"""Repairs, for missions TF2 would load incompletely or leave stuck, and template files."""
+
 from unittest.mock import patch
 
-from app.services.mvm_popfile import (
-    MAX_ATTRIBUTES_PER_BLOCK, MAX_ITEMS_PER_BOT, MAX_UPLOAD_BYTES,
-    _validate_popfile, validate_popfile,
-)
+from app.services.mvm_popfile import MAX_INVADERS, MAX_LIBRARIES, MAX_LIVE_TANKS, MAX_UPLOAD_BYTES
+from tests.test_mvm_popfile import MINIMAL_DECOY_POP, PopfileTestCase, group, schedule, wave
 
 
-def wave(body):
-    return b"WaveSchedule { Wave { " + body + b" } }"
+TANK = "Tank { StartingPathTrackNode boss_path_1 }"
 
 
-def robots(fields):
-    return wave(b"WaveSpawn { Where spawnbot TotalCount 1 TFBot { " + fields + b" } }")
+class PopfileRepairTests(PopfileTestCase):
+    def test_robots_lose_only_the_fields_tf2_would_choke_on(self):
+        for field, code in (
+            ("Skil Hard", "unknown_key"),
+            ("CustomBlock { a b }", "unknown_block"),
+            ("Skill Impossible", "invalid_skill"),
+            ("Attributes Unknown", "unknown_bot_attribute"),
+            ("WeaponRestrictions Unknown", "invalid_weapon_restriction"),
+            ("BehaviorModifiers Unknown", "invalid_behavior_modifier"),
+            ("Template Missing", "unresolved_template"),
+            ("Item { a b }", "unexpected_block"),
+            ("ItemAttributes 5", "expected_block"),
+            ('ItemAttributes { "damage bonus" 2 }', "missing_itemname"),
+        ):
+            with self.subTest(field=field):
+                text = self.accepted(wave(group(f"Class Scout Health 300 {field}")), code, confirm=True)
+                self.assertEqual(text, self.accepted(wave(group("Class Scout Health 300"))))
+
+    def test_robots_without_a_class_are_omitted(self):
+        text = self.accepted(wave(group() + group("Class Unknown")),
+                             "invalid_class", "missing_class", "missing_spawner", confirm=True)
+        self.assertEqual(text.count("TFBot"), 1)
+        squad = "WaveSpawn { Where spawnbot TotalCount 1 Squad { %s } }"
+        for spawner in (squad % "TFBot { Name x }", squad % "", (squad % "").replace("Squad", "RandomChoice")):
+            text = self.accepted(wave(group() + spawner), "missing_spawner", confirm=True, ignore_other=True)
+            self.assertNotIn("Squad", text)
+            self.assertNotIn("RandomChoice", text)
+
+    def test_custom_icons_fall_back_to_stock(self):
+        for name in ("heavy_steelfist", "scout_bat", "soldier_burstfire", "demoknight_samurai"):
+            text = self.accepted(wave(group(f"Class Scout ClassIcon {name.upper()}_GIANT")),
+                                 "class_icon_replaced")
+            self.assertIn(f'ClassIcon "{name}"', text)
+        self.accepted(wave(group("Class Sniper ClassIcon Sniper_bow_multi")))
+        for name in ("scout_bat_giant_more", "../folder/icon", "x" * 65):
+            text = self.accepted(wave(group(f"Class Scout ClassIcon {name}")), "class_icon_fallback")
+            self.assertNotIn("ClassIcon", text)
+
+    def test_known_misspellings_are_corrected(self):
+        text = self.accepted(wave(group("Class Demoman Item tf_weapon_granadelauncher")), "item_replaced")
+        self.assertIn('Item "TF_WEAPON_GRENADELAUNCHER"', text)
+        text = self.accepted(wave(group(
+            'Class Heavy CharacterAttributes { "minigun spinup rate increased" 2 }')), "attribute_renamed", confirm=True)
+        self.assertIn('"minigun spinup time increased" "2"', text)
+
+    def test_attributes_keep_the_last_value_and_one_limit(self):
+        text = self.accepted(wave(group(
+            'Class Scout CharacterAttributes { "damage bonus" 2 "damage bonus" 3 }')), "attribute_overridden")
+        self.assertEqual(text.count("damage bonus"), 1)
+        self.assertIn('"damage bonus" "3"', text)
+        text = self.accepted(wave(group(
+            'Class Scout CharacterAttributes { "bullets per shot bonus" 9999999 }')), "attribute_adjusted", confirm=True)
+        self.assertIn('"bullets per shot bonus" "1000"', text)
+        text = self.accepted(wave(group(
+            f'Class Scout CharacterAttributes {{ "damage bonus" {"9" * 60} }}')), "attribute_adjusted")
+        self.assertIn(f'"damage bonus" "1{"0" * 30}"', text)
+
+    def test_counts_that_never_spawn_are_raised_or_lowered(self):
+        text = self.accepted(wave(group(fields="SpawnCount 8 MaxActive 3")), "spawn_exceeds_max_active", confirm=True)
+        self.assertIn('MaxActive "8"', text)
+        text = self.accepted(wave(group(fields="SpawnCount 50")), "out_of_range", confirm=True)
+        self.assertIn(f'SpawnCount "{MAX_INVADERS}"', text)
+        text = self.accepted(wave(group(fields="MaxActive 0")), "out_of_range", confirm=True)
+        self.assertIn('MaxActive "1"', text)
+        self.assertIn('TotalCount "1"', self.accepted(wave("WaveSpawn { Where spawnbot TFBot { Class Scout } }")))
+        squad = "Squad { " + "TFBot { Class Scout } " * 3 + "}"
+        self.accepted(wave(f"WaveSpawn {{ Where spawnbot TotalCount 4 SpawnCount 1 MaxActive 2 {squad} }}"))
+        big = "Squad { " + "TFBot { Class Scout } " * (MAX_INVADERS + 1) + "}"
+        self.rejected(wave(f"WaveSpawn {{ Where spawnbot TotalCount 23 {big} }}"), "squad_too_large")
+
+    def test_spawn_points_come_from_the_map(self):
+        raw = wave(group())
+        text = self.accepted(raw.replace("spawnbot", "spawnbot Where not_here"), "invalid_spawn")
+        self.assertEqual(text, self.accepted(raw))
+        self.assertEqual(self.accepted(raw.replace("spawnbot", "not_here"), "invalid_spawn", confirm=True), text)
+        self.assertEqual(self.accepted(raw.replace("Where spawnbot", ""), "missing_where", confirm=True), text)
+        self.assertIn('Where "Behind"', self.accepted(raw.replace("spawnbot", "behind")))
+        text = self.accepted(raw.replace("spawnbot", "spawnbot_mission_sniper"), "invalid_spawn",
+                             confirm=True, map_name="mvm_mannhattan")
+        self.assertIn('Where "spawnbot_mission_sniper0"', text)
+
+    def test_waits_that_never_end_are_removed(self):
+        def waits(first, second, support=""):
+            return wave(group(fields=f"Name a {first}") + group(fields=f"Name b {second} {support}"))
+
+        for key in ("WaitForAllSpawned", "WaitForAllDead"):
+            with self.subTest(key=key):
+                self.assertIn(f'{key} "B"', self.accepted(waits(f"{key} B", "")))
+                self.assertIn(f'{key} "B"', self.accepted(waits(f"{key} B", "", "Support Limited")))
+                self.assertIn(f'{key} "gone"', self.accepted(waits(f"{key} gone", ""), "unmatched_wait"))
+                text = self.accepted(waits(f"{key} b", "", "Support 1"), "dependency_on_infinite_support", confirm=True)
+                self.assertNotIn(key, text)
+                self.assertNotIn(key, self.accepted(waits(f"{key} a", ""), "wavespawn_cycle", confirm=True))
+                # The group listed first goes first.
+                text = self.accepted(waits(f"{key} b", f"{key} a"), "wavespawn_cycle", confirm=True)
+                self.assertNotIn(f'{key} "b"', text)
+                self.assertIn(f'{key} "a"', text)
+        # Every group of a name must finish, and support alone never blocks a wave.
+        self.accepted(wave(group(fields="Name a") + group(fields="Name a Support 1") + group(fields="WaitForAllDead a")),
+                      "dependency_on_infinite_support", confirm=True)
+        self.accepted(wave(group() + group(fields="Name s Support 1 WaitForAllDead s")))
+        chain = "".join(group(fields=f"Name g{i} WaitForAllDead g{i + 1}") for i in range(3000))
+        self.accepted(wave(chain + group(fields="Name g3000")))
+
+    def test_tanks_always_get_a_route(self):
+        text = self.accepted(wave("WaveSpawn { TotalCount 1 Tank { Health 10 } }"), "missing_tank_path")
+        self.assertIn('StartingPathTrackNode "boss_path_1"', text)
+        text = self.accepted(wave("WaveSpawn { TotalCount 1 Tank { StartingPathTrackNode wrong } }"),
+                             "invalid_tank_path", confirm=True)
+        self.assertIn('StartingPathTrackNode "boss_path_1"', text)
+        text = self.accepted(wave(group() + "WaveSpawn { TotalCount 1 " + TANK + " }"), "tank_not_supported_on_map",
+                             "missing_spawner", confirm=True, map_name="mvm_mannhattan")
+        self.assertNotIn("Tank", text)
+        self.accepted(wave(f"WaveSpawn {{ TotalCount 20 SpawnCount 5 {TANK} }}"))
+        text = self.accepted(wave(f"WaveSpawn {{ TotalCount 500 {TANK} }}"), "tank_max_active_exceeded", confirm=True)
+        self.assertIn(f'MaxActive "{MAX_LIVE_TANKS}"', text)
+
+    def test_wave_relays_are_translated_only_in_their_own_event(self):
+        raw = wave("DoneOutput { Target wave_finished_relay Action trigger } " + group())
+        text = self.accepted(raw, "wave_relay_replaced", map_name="mvm_mannhattan")
+        self.assertIn('Target "wave_finished_reset_spawns"', text)
+        for kept in (raw.replace("DoneOutput", "StartWaveOutput"), raw.replace("finished", "other")):
+            self.accepted(kept, map_name="mvm_mannhattan")
+        # Ghost Town has two start relays. The other one swaps in the Wave 666 bomb.
+        raw = wave("StartWaveOutput { Target wave_start_relay Action Trigger } " + group())
+        for target in ("wave_start_relay", "wave_start_relay_666"):
+            text = self.accepted(raw.replace("wave_start_relay", target), map_name="mvm_ghost_town")
+            self.assertIn(f'Target "{target}"', text)
+        text = self.accepted(raw.replace("wave_start_relay", "wave_start_relay_classic"),
+                             "wave_relay_replaced", map_name="mvm_ghost_town")
+        self.assertIn('Target "wave_start_relay"', text)
+
+    def test_missions_that_cannot_run_are_omitted(self):
+        def change(old, new):
+            return MINIMAL_DECOY_POP.replace(old, new)
+
+        for raw, codes, confirm in (
+            (change("BeginAtWave 1", "BeginAtWave 2"), ["inactive_mission_removed"], False),
+            (change("Objective DestroySentries", "Objective Unknown"), ["invalid_objective"], True),
+            (change("Objective DestroySentries", ""), ["invalid_objective"], True),
+            (change("T_TFBot_SentryBuster", "Missing"), ["unresolved_template", "missing_class", "missing_tfbot"], True),
+        ):
+            with self.subTest(codes=codes):
+                self.assertNotIn("Mission", self.accepted(raw, *codes, confirm=confirm))
+        for value in ("0", "4", "999999"):
+            self.assertIn(f'CooldownTime "{value}"', self.accepted(change("CooldownTime 30", f"CooldownTime {value}")))
+        mission = "Mission { Objective Spy TFBot { Class Spy } }"
+        text = self.accepted(schedule(mission + "Wave { " + group() + " }"), "mission_spawn_added", confirm=True)
+        self.assertIn('Where "spawnbot_mission_spy"', text)
+
+    def test_header_values(self):
+        for header, stored in (
+            ("StartingCurrency 99999", 'StartingCurrency "30000"'), ("RespawnWaveTime -1", None),
+            ("AddSentryBusterWhenDamageDealtExceeds -5", 'AddSentryBusterWhenDamageDealtExceeds "0"'),
+        ):
+            code = "out_of_range" if stored else "respawn_default"
+            text = self.accepted(wave(group(), header), code, confirm=True)
+            self.assertIn(stored or "WaveSchedule", text)
+        for header, stored in (
+            ("Advanced 3", 'Advanced "1"'), ("FixedRespawnWaveTime yes", 'FixedRespawnWaveTime "1"'),
+            ("EventPopfile halloween", 'EventPopfile "Halloween"'),
+            ("CanBotsAttackWhileInSpawnRoom false", 'CanBotsAttackWhileInSpawnRoom "no"'),
+        ):
+            self.assertIn(stored, self.accepted(wave(group(), header)))
 
 
-class PopfileCompatibilityTests(unittest.TestCase):
-    def repaired(self, raw, *, library=None, map_name="mvm_decoy"):
-        result = validate_popfile(raw, map_name, library=library)
-        self.assertTrue(result.ok, result.errors)
-        self.assertTrue(any(w.requires_confirmation for w in result.warnings))
-        clean = _validate_popfile(result.canonical_bytes, map_name, compatibility=False)
-        self.assertTrue(clean.ok, clean.errors)
-        self.assertEqual(clean.canonical_bytes, result.canonical_bytes)
-        self.assertEqual(clean.warnings, [])
-        return result.canonical_bytes
+class PopfileTemplateTests(PopfileTestCase):
+    def mission(self, *bases, templates="", robot="Template Runner"):
+        return "".join(f"#base {b}\n" for b in bases) + wave(group(robot), templates and f"Templates {{ {templates} }}")
 
-    def rejected(self, raw, code, *, library=None, map_name="mvm_decoy"):
-        result = validate_popfile(raw, map_name, library=library)
-        self.assertFalse(result.ok)
-        self.assertIsNone(result.canonical_bytes)
-        self.assertIn(code, {e.code for e in result.errors}, result.errors)
+    @staticmethod
+    def library(templates, before="", after=""):
+        return f"{before}\nWaveSchedule {{ Templates {{ {templates} }} {after} }}".encode()
 
-    def test_companion_only_imports_referenced_templates_transitively(self):
-        raw = b"#base robot_standard.pop\n#base Bots.pop\n" + robots(b"Template Runner")
-        library = b"""WaveSchedule { Templates {
-            Runner { Template Parent } Parent { Class Scout } Unused { Class Medic }
-        } }"""
-        output = self.repaired(raw, library=("bots.pop", library))
-        self.assertIn(b"#base robot_standard.pop", output)
-        self.assertNotIn(b"bots.pop", output.lower())
-        self.assertIn(b'Template "Parent"', output)
-        self.assertIn(b'Class "Scout"', output)
-        self.assertNotIn(b"Unused", output)
-        self.rejected(raw, "base_not_allowed")
-        self.rejected(raw, "base_not_allowed", library=("missing.pop", library))
-        for name in ("../bots.pop", "/bots.pop", "bots.zip", "robot_standard.pop", "a\\b.pop"):
-            self.rejected(raw, "invalid_library_name", library=(name, library))
-        self.rejected(raw, "file_too_large", library=("bots.pop", library.ljust(MAX_UPLOAD_BYTES)))
+    def test_only_used_templates_are_kept(self):
+        text = self.accepted(self.mission(
+            templates="Runner { Template Parent } Parent { Class Scout } Unused { Class Medic Skill Bogus }"))
+        self.assertIn('Template "Parent"', text)
+        self.assertNotIn("Unused", text)
+        self.assertIn('Class "Pyro"', self.accepted(
+            self.mission(templates="Runner { Class Pyro } runner { Class Spy }"), "duplicate_template"))
 
-    def test_library_has_no_directives_trust_or_extra_roots(self):
-        raw = b"#base bots.pop\n" + robots(b"Template Runner")
-        lib = b"WaveSchedule { Templates { Runner { Class Scout } } }"
-        for bad, code in [
-            (b"#include file.pop\n" + lib, "include_forbidden"),
-            (b"#base robot_standard.pop\n" + lib, "base_forbidden"),
-            (lib + b" WaveSchedule {}", "invalid_library"),
-            (lib.replace(b"Templates", b"Wave {} Templates"), "invalid_library"),
-            (lib.replace(b"Runner", b"Runner {} runner"), "duplicate_template"),
-            (lib.replace(b"Class Scout", b"Template Runner"), "template_cycle"),
-            (lib.replace(b"Class Scout", b"Template Unknown"), "unresolved_template"),
-            (lib.replace(b"Class Scout", b"Class Scout LuaScript abc"), "forbidden_feature"),
-            (lib.replace(b"Class Scout", b"Class Scout CharacterAttributes { \"damage bonus\" NaN }"),
-             "non_finite_number"),
-        ]:
-            with self.subTest(code=code):
-                self.rejected(raw, code, library=("bots.pop", bad))
-        collision = raw.replace(b"WaveSchedule {", b"WaveSchedule { Templates { Runner { Class Heavyweapons } }")
-        self.rejected(collision, "duplicate_template", library=("bots.pop", lib))
-
-    def test_repairs_count_source_fields_and_all_template_expansions(self):
-        self.rejected(robots(b'Class Scout ' + b'Item "Killer\'s Kabuto" ' * (MAX_ITEMS_PER_BOT + 1)),
-                      "too_many_items")
-        self.rejected(robots(b'Class Scout CharacterAttributes { ' +
-                             b'"override footstep sound set" 11 ' * (MAX_ATTRIBUTES_PER_BLOCK + 1) + b'}'),
-                      "too_many_attributes")
-        raw = b"#base bots.pop\n" + robots(b"Template Runner")
-        library = b"WaveSchedule { Templates { Runner { Class Scout } } }"
+    def test_templates_that_crash_tf2_are_refused(self):
+        self.rejected(self.mission(templates="Runner { Template B } B { Template Runner }"), "template_cycle")
+        deep = " ".join(f"T{i} {{ Template T{i + 1} }}" for i in range(20)) + " T20 { Class Scout }"
+        self.rejected(self.mission(templates=deep, robot="Template T0"), "template_depth_exceeded")
+        # Using the end of the chain first must not hide its length.
+        self.rejected(wave(group("Template T10") + group("Template T0"), f"Templates {{ {deep} }}"),
+                      "template_depth_exceeded")
         with patch("app.services.mvm_popfile.MAX_EXPANDED_NODES", 1):
-            self.rejected(raw, "expansion_budget_exceeded", library=("bots.pop", library))
+            self.rejected(self.mission(templates="Runner { Class Scout }"), "expansion_budget_exceeded")
 
-    def test_repeated_template_only_warns_once_per_source_change(self):
-        raw = b"""WaveSchedule {
-            Templates { Runner { Class Scout CharacterAttributes {
-                "damage bonus" 2 "damage bonus" 3 "override footstep sound set" 11
-            } } }
-            Wave { WaveSpawn { Where spawnbot TotalCount 2 Squad {
-                TFBot { Template Runner } TFBot { Template Runner }
-            } } }
-        }"""
-        result = validate_popfile(raw, "mvm_decoy")
-        self.assertTrue(result.ok, result.errors)
-        self.assertCountEqual([w.code for w in result.warnings],
-                              ["attribute_overridden", "footstep_override_removed"])
-        self.assertEqual(result.canonical_bytes.count(b'"damage bonus"'), 1)
+    def test_companions_are_merged_into_one_file(self):
+        raw = self.mission("robot_standard.pop", "Bots.pop", "more.pop", robot="Template Runner")
+        bots = self.library("Runner { Template Parent Health 5 } Unused { Class Medic }")
+        more = self.library("Parent { Class Scout } Runner { Class Spy Health 9 Name Late }")
+        text = self.accepted(raw, "templates_imported", libraries=[("bots.pop", bots), ("MORE.pop", more)])
+        self.assertIn("#base robot_standard.pop", text)
+        self.assertEqual(text.count("#base"), 1)
+        # The first file that defines a field wins.
+        self.assertIn('Health "5"', text)
+        self.assertIn('Name "Late"', text)
+        self.assertNotIn("Unused", text)
+        self.rejected(raw, "base_not_allowed")
+        self.rejected(raw, "base_not_allowed", line=3, libraries=[("bots.pop", bots)])
 
-    def test_singleton_tank_squad_always_uses_tank_checks(self):
-        raw = wave(b"WaveSpawn { TotalCount 1 Squad { Tank { Health 500000 } } }")
-        output = self.repaired(raw)
-        self.assertNotIn(b"Squad", output)
-        self.assertIn(b'StartingPathTrackNode "boss_path_1"', output)
-        self.rejected(raw, "missing_tank_path", map_name="mvm_mannhattan")
-        self.rejected(raw.replace(b"Health", b"StartingPathTrackNode wrong Health"), "invalid_tank_path")
-        self.rejected(raw.replace(b"Health", b"OnKilledOutput { Target boss_dead_relay Action Command } Health"),
-                      "output_action_forbidden")
-        self.rejected(raw.replace(b"Health", b"OnKilledOutput { Target boss_dead_relay Action Trigger Param x } Health"),
-                      "output_param_or_delay_forbidden")
-        self.rejected(raw.replace(b"TotalCount 1", b"TotalCount 13"), "too_many_tanks")
-        self.rejected(raw.replace(b"Tank", b"TFBot { Class Scout } Tank"), "unknown_block")
-        self.rejected(raw.replace(b"Squad", b"Support 1 Squad"), "unknown_block")
+    def test_companions_can_use_other_companions_and_stock_files(self):
+        raw = self.mission("bots.pop")
+        bots = self.library("Runner { Template T_TFBot_SentryBuster }", before="#base robot_giant.pop\n#base more.pop")
+        more = self.library("Runner { Name Nested }", before="#base bots.pop")
+        text = self.accepted(raw, "templates_imported", libraries=[("bots.pop", bots), ("more.pop", more)])
+        self.assertIn("#base robot_giant.pop", text)
+        self.assertIn('Name "Nested"', text)
 
-    def test_tank_pacing_never_removes_an_existing_dependency(self):
-        spawn = b"WaveSpawn { TotalCount 1 Tank { StartingPathTrackNode boss_path_1 } }"
-        output = self.repaired(wave(spawn * 6))
-        self.assertEqual(output.count(b"WaitForAllDead"), 2)
-        self.assertEqual(output.count(b"StartingPathTrackNode"), 6)
-        target = spawn.replace(b"TotalCount", b"Name first TotalCount")
-        waiter = b"WaveSpawn { Where spawnbot WaitForAllDead first TotalCount 1 TFBot { Class Soldier } }"
-        self.rejected(wave(target + spawn * 4 + waiter), "live_tank_limit_exceeded")
-        self.rejected(wave(spawn.replace(b"TotalCount 1", b"TotalCount 6 SpawnCount 2")), "live_tank_limit_exceeded")
-        self.rejected(wave(spawn.replace(b"TotalCount 1", b"TotalCount 5 SpawnCount 5")), "tank_spawn_count_exceeded")
+    def test_mission_templates_win_over_companions(self):
+        raw = self.mission("bots.pop", templates="Runner { Class Heavy }")
+        text = self.accepted(raw, libraries=[("bots.pop", self.library("Runner { Class Scout Health 7 }"))])
+        self.assertIn('Class "Heavy"', text)
+        self.assertIn('Health "7"', text)
 
-    def test_finite_squad_and_batch_repairs(self):
-        raw = wave(b"WaveSpawn { Where spawnbot TotalCount 8 MaxActive 2 SpawnCount 2 Squad { "
-                   + b"TFBot { Class Soldier } " * 3 + b"} }")
-        output = self.repaired(raw)
-        self.assertIn(b'SpawnCount "3"', output)
-        self.assertIn(b'MaxActive "3"', output)
-        self.assertIn(b'TotalCount "6"', output)
-        self.rejected(raw.replace(b"Squad", b"Support Limited Squad"), "squad_exceeds_max_active")
-        self.rejected(raw.replace(b"SpawnCount 2", b"SpawnCount 50"), "out_of_range")
+    def test_unneeded_files_do_not_block_an_upload(self):
+        raw = self.mission("gone.pop", robot="Class Scout")
+        self.accepted(raw, "unused_base")
+        self.accepted(raw, "unused_base", "unused_library", libraries=[("other.pop", self.library(""))])
+        self.accepted(self.mission("robot_giant.pop", robot="Class Scout"), "stock_library_ignored",
+                      libraries=[("robot_giant.pop", b"changed copy")])
 
-    def test_unlimited_robot_support_accounting_stays_bounded(self):
-        goal = b"WaveSpawn { Where spawnbot TotalCount 1 TFBot { Class Scout } }"
-        support = (b"WaveSpawn { Where spawnbot Support 1 TotalCount 10000 MaxActive 3 SpawnCount 2 "
-                   b"WaitBetweenSpawns 10 TotalCurrency 20000 TFBot { Class Scout } }")
-        output = self.repaired(wave(goal + support))
-        self.assertIn(b'Support "1"', output)
-        self.assertIn(b'TotalCount "242"', output)
-        self.assertIn(b'TotalCurrency "484"', output)
-        self.rejected(wave(support), "endless_wave")
-        for changed in (support.replace(b"Support 1", b"Support Limited"),
-                        support.replace(b"10000", b"10001"), support.replace(b"MaxActive 3", b""),
-                        support.replace(b"WaitBetweenSpawns 10", b"WaitBetweenSpawns 0")):
-            self.rejected(wave(goal + changed), "out_of_range")
+    def test_companions_follow_the_same_rules(self):
+        raw = self.mission("bots.pop")
+        good = "Runner { Class Scout }"
+        for data, code in (
+            (self.library(good, before="#include file.pop"), "include_forbidden"),
+            (self.library("Runner { Template Runner }"), "template_cycle"),
+            (self.library('Runner { Class Scout CharacterAttributes { "damage bonus" NaN } }'), "non_finite_number"),
+            (b"PK\x03\x04", "binary_file"),
+            (self.library(good).ljust(MAX_UPLOAD_BYTES), "file_too_large"),
+        ):
+            with self.subTest(code=code):
+                self.rejected(raw, code, libraries=[("bots.pop", data)])
+        for name in ("../bots.pop", "/bots.pop", "bots.zip", "a\\b.pop"):
+            self.rejected(raw, "invalid_library_name", libraries=[(name, self.library(good))])
+        many = [(f"bots{i}.pop", self.library(good)) for i in range(MAX_LIBRARIES + 1)]
+        self.rejected(raw, "too_many_libraries", libraries=many)
+        text = self.accepted(raw, "library_content_ignored", "templates_imported", confirm=True,
+                             libraries=[("bots.pop", self.library(good, after="Wave { }"))])
+        self.assertEqual(text.count("\tWave\n"), 1)
 
-    def test_large_groups_require_explicit_limits_and_bounded_pacing(self):
-        group = (b"WaveSpawn { Where spawnbot TotalCount 1000 MaxActive 22 SpawnCount 11 "
-                 b"WaitBetweenSpawns 0 TFBot { Class Soldier } }")
-        for key in (b"WaitBetweenSpawns", b"WaitBetweenSpawnsAfterDeath"):
-            raw = wave(group.replace(b"WaitBetweenSpawns", key))
-            self.assertIn(key + b' "2"', self.repaired(raw))
-            strict = _validate_popfile(raw, "mvm_decoy", compatibility=False)
-            self.assertIn("large_group_interval", [e.code for e in strict.errors])
-        self.assertIn(b'WaitBetweenSpawns "2"', self.repaired(wave(group.replace(b"WaitBetweenSpawns 0", b""))))
-        self.rejected(wave(group.replace(b"MaxActive 22", b"")), "large_group_limits")
-        self.rejected(wave(group.replace(b"1000", b"1025")), "out_of_range")
-        self.rejected(wave(group * 3), "wave_total_count_exceeded")
-
-    def test_output_translation_is_event_and_action_specific(self):
-        raw = b"WaveSchedule { Wave { DoneOutput { Target wave_finished_relay Action Trigger } " \
-              b"WaveSpawn { Where spawnbot TotalCount 1 TFBot { Class Scout } } } }"
-        output = self.repaired(raw, map_name="mvm_mannhattan")
-        self.assertIn(b'Action "Trigger"', output)
-        self.assertIn(b'Target "wave_finished_reset_spawns"', output)
-        for original, new, code in [
-            (b"Trigger", b"Command", "output_action_forbidden"),
-            (b"Trigger", b"Trigger Delay 0", "output_param_or_delay_forbidden"),
-            (b"DoneOutput", b"StartWaveOutput", "output_not_allowed"),
-            (b"wave_finished_relay", b"other_relay", "output_not_allowed"),
-        ]:
-            self.rejected(raw.replace(original, new), code, map_name="mvm_mannhattan")
-
-    def test_attribute_repairs_preserve_validation_of_all_values(self):
-        raw = robots(b'Class Soldier Attributes DisableDodge CharacterAttributes { '
-                     b'"damage bonus" 30 "damage bonus" 50 "fire rate bonus" -1 '
-                     b'"set item tint RGB" 16777215 "SPELL: set Halloween footstep type" 13595446 }')
-        output = self.repaired(raw)
-        self.assertIn(b'"fire rate bonus" "0.1"', output)
-        self.assertEqual(output.count(b'"damage bonus"'), 1)
-        self.assertIn(b'"damage bonus" "50"', output)
-        for before, after, code in [
-            (b" 30 ", b" nan ", "non_finite_number"),
-            (b" 30 ", b" 9999999 ", "out_of_range"),
-            (b"-1 ", b"-999 ", "out_of_range"),
-            (b"16777215", b"16777216", "out_of_range"),
-            (b"13595446", b"13595447", "out_of_range"),
-            (b"DisableDodge", b"Unknown", "unknown_bot_attribute"),
-        ]:
-            self.rejected(raw.replace(before, after), code)
+    def test_messages_name_the_template_file(self):
+        result = self.rejected(self.mission("bots.pop"), "non_finite_number", line=3,
+                               libraries=[("bots.pop", b"WaveSchedule { Templates { Runner {\nClass Scout\nHealth nan } } }")])
+        self.assertTrue(result.errors[0].message.startswith("bots.pop: "), result.errors)
