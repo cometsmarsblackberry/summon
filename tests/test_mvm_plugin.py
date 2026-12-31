@@ -133,6 +133,18 @@ class MvMPluginTests(unittest.TestCase):
         lines = [line for line in log.splitlines() if "ustom mission" in line]
         self.fail(f"Expected {message!r}, got {lines}")
 
+    def wait_for_player_title(self, expected):
+        """Wait for the file name that players' games turn into the mission title."""
+        for _ in range(20):
+            reply = self.rcon(
+                'script printl("shown=" + NetProps.GetPropString(Entities.FindByClassname('
+                'null, "tf_objective_resource"), "m_iszMvMPopfileName") + "=")'
+            )
+            if f"shown={expected}=" in reply:
+                return
+            time.sleep(0.5)
+        self.fail(f"Expected {expected!r}, got {reply!r}")
+
     def switch_to_unexpected_file(self, playing):
         # TF2 only switches to a file that exists.
         folder = "tf/scripts/population/mvm_decoy_summon_"
@@ -219,6 +231,40 @@ class MvMPluginTests(unittest.TestCase):
         self.command(5, "load", name="ミ" * 100)
         self.wait_for(5, "active")
         self.wait_for_message("Loaded custom mission: " + "ミ" * 21 + " (1 wave).")
+
+    def test_players_see_the_mission_name_instead_of_the_file_id(self):
+        first, second = (f"mvm_decoy_summon_{seq:016x}" for seq in (1, 2))
+        self.command(1, "load", name="Foo_v1.2 100%s")
+        # The backend is still told which file it is.
+        self.wait_for(1, "active", first)
+        self.wait_for_player_title("mvm_Foo_v1.2 100%s.pop")
+        # Loading the same file again makes TF2 send the real path again.
+        self.command(2, "load", name="Foo_v1.2 100%s", revision_id=f"{1:016x}")
+        self.wait_for(2, "active", first)
+        self.wait_for_player_title("mvm_Foo_v1.2 100%s.pop")
+        # A replacement has the same name but is a different file.
+        self.command(3, "replace", name="Foo_v1.2 100%s", revision_id=f"{2:016x}")
+        self.wait_for(3, "active", second)
+        self.wait_for_player_title("mvm_Foo_v1.2 100%s.pop")
+
+        # An upload can be named after a stock mission. Switching to that one
+        # must still end the custom mission.
+        self.command(4, "load", name="decoy_advanced")
+        self.wait_for(4, "active")
+        self.wait_for_player_title("mvm_decoy_advanced.pop")
+        self.rcon("sm_mission advanced")
+        self.wait_for(4, "stock", "mvm_decoy_advanced")
+        self.wait_for_player_title("scripts/population/mvm_decoy_advanced.pop")
+        self.check_guard(False)
+
+        # Older backends send no name.
+        self.command(5, "load")
+        playing = f"mvm_decoy_summon_{5:016x}"
+        self.wait_for(5, "active", playing)
+        self.wait_for_player_title(f"scripts/population/{playing}.pop")
+        self.command(6, "restore")
+        self.wait_for(6, "stock", "mvm_decoy")
+        self.wait_for_player_title("scripts/population/mvm_decoy.pop")
 
     def test_failed_load_keeps_track_of_the_mission_still_playing(self):
         playing = f"mvm_decoy_summon_{1:016x}"

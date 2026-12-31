@@ -22,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.34"
+#define PLUGIN_VERSION "1.6.35"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -272,6 +272,9 @@ char g_sCustomMvMRevision[32];
 char g_sCustomMvMExpectedName[MAX_MAP_NAME_LENGTH + 32];
 // The name players see. Empty if the backend does not send one.
 char g_sCustomMvMName[MAX_MVM_MISSION_NAME_LENGTH];
+// The file name sent to players in place of the real one, and the mission it means.
+char g_sCustomMvMShownFile[MAX_MVM_MISSION_NAME_LENGTH + 16];
+char g_sCustomMvMShownMission[MAX_MAP_NAME_LENGTH + 32];
 int g_iMvMMaxInvadersRestore;
 int g_iCustomMvMRestoreSeq = -1; // 0 for automatic recovery, positive for a backend request.
 int g_iCustomMvMRestoreRestarts = 0;
@@ -4551,6 +4554,11 @@ void GetCurrentMvMMission(char[] mission, int missionSize)
 {
     char path[PLATFORM_MAX_PATH];
     GetEntPropString(GetMvMResource(), Prop_Send, "m_iszMvMPopfileName", path, sizeof(path));
+    if (path[0] != '\0' && StrEqual(path, g_sCustomMvMShownFile))
+    {
+        strcopy(mission, missionSize, g_sCustomMvMShownMission);
+        return;
+    }
     ReplaceString(path, sizeof(path), ".pop", "", false);
     strcopy(mission, missionSize, path[FindCharInString(path, '/', true) + 1]);
 }
@@ -5498,6 +5506,27 @@ bool HasMvMGameStarted()
     return GameRules_GetRoundState() > RoundState_StartGame;
 }
 
+// TF2 titles a mission it does not know after its file name, which is an ID for
+// uploaded missions. m_iszMvMPopfileName is only what players are sent, so the
+// real name can go there. The game itself keeps the path elsewhere. Call this
+// only while TF2 has the expected mission selected.
+void ShowCustomMvMNameToPlayers()
+{
+    if (g_sCustomMvMName[0] == '\0')
+        return;
+
+    char current[PLATFORM_MAX_PATH];
+    GetEntPropString(GetMvMResource(), Prop_Send, "m_iszMvMPopfileName", current, sizeof(current));
+    if (StrEqual(current, g_sCustomMvMShownFile))
+        return;
+
+    // Titles leave out "mvm_" and ".pop". TF2 always sends a folder too, so
+    // without one this cannot be mistaken for a mission TF2 has selected.
+    Format(g_sCustomMvMShownFile, sizeof(g_sCustomMvMShownFile), "mvm_%s.pop", g_sCustomMvMName);
+    strcopy(g_sCustomMvMShownMission, sizeof(g_sCustomMvMShownMission), g_sCustomMvMExpectedName);
+    SetEntPropString(GetMvMResource(), Prop_Send, "m_iszMvMPopfileName", g_sCustomMvMShownFile);
+}
+
 public Action Timer_VerifyCustomMvMLoad(Handle timer, int gen)
 {
     g_hCustomMvMVerifyTimer = INVALID_HANDLE;
@@ -5512,6 +5541,7 @@ public Action Timer_VerifyCustomMvMLoad(Handle timer, int gen)
         QuarantineAndRestoreStock("TF2 rejected or fell back from the custom mission file.");
         return Plugin_Stop;
     }
+    ShowCustomMvMNameToPlayers();
     if (totalWaves <= 0)
     {
         if (HasMvMGameStarted())
@@ -5660,6 +5690,7 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
         QuarantineAndRestoreStock("TF2 switched to an unexpected custom mission file.");
         return Plugin_Continue;
     }
+    ShowCustomMvMNameToPlayers();
 
     // The wave count means nothing until the game has started.
     if (!g_bCustomMvMActive && g_sCustomMvMRevision[0] != '\0' && StrEqual(g_sCustomMvMStatus, "selected"))
