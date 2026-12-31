@@ -331,6 +331,8 @@ class PopfileValidationResult:
     canonical_bytes: bytes | None = None
     summary: PopfileSummary | None = None
     warnings: list[PopfileWarning] = field(default_factory=list)
+    # Names of #base files the mission needs and the upload did not include.
+    missing_templates: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -359,6 +361,7 @@ class _Diagnostics:
     def __init__(self, *, compatibility: bool = False):
         self.items: list[PopfileError] = []
         self.warnings: list[PopfileWarning] = []
+        self.missing_templates: list[str] = []
         self.compatibility = compatibility
         self.expanded_nodes = 0
         self.source = ""  # The template file being read, for messages about its lines.
@@ -1110,6 +1113,7 @@ def _clean_robot(nodes: list[_Node], ctx: _Context, *, wave: int | None, event: 
         if key == "Template":
             cleaned = value.strip()
             if cleaned not in ctx.templates:
+                errors.missing_templates = list(ctx.missing_bases)
                 for base, line in ctx.missing_bases.items():
                     errors.add(line, "base_not_allowed",
                                f"This mission needs templates from {base!r}. Upload that file with it.", field="#base")
@@ -1722,7 +1726,10 @@ def _validate_popfile(
     except _ParseAbort:
         canonical, summary = None, None
     if errors or canonical is None:
-        return PopfileValidationResult(ok=False, errors=errors.items, warnings=errors.warnings)
+        return PopfileValidationResult(
+            ok=False, errors=errors.items, warnings=errors.warnings,
+            missing_templates=errors.missing_templates,
+        )
     return PopfileValidationResult(
         ok=True,
         errors=[],

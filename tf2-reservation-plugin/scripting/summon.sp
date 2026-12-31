@@ -5281,7 +5281,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (StrEqual(action, "load") && IsMvMWaveRunning())
     {
-        FailCustomMvMMission(seq, "", "failed", "Cannot load during an active wave. Use Replace and restart.");
+        FailCustomMvMMission(seq, "", "failed", "A wave is running. Press Load again on the reservation page to stop it.");
         return;
     }
 
@@ -5397,7 +5397,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!isReplace && IsMvMWaveRunning())
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "failed", "Wave started before mission download finished. Use Replace and restart.");
+        FailCustomMvMMission(seq, revId, "failed", "A wave started before the mission was downloaded. Press Load again on the reservation page to stop it.");
         return;
     }
 

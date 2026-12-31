@@ -1290,6 +1290,7 @@ async def upload_mvm_mission(
                 "ok": False,
                 "errors": [err.to_dict() for err in validation.errors],
                 "warnings": warnings,
+                "missing_templates": validation.missing_templates,
             },
         )
 

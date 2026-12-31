@@ -175,7 +175,9 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
                 files={"file": ("mission.pop", mission), "templates": (name, contents)},
             )
 
-        self.assertEqual(upload("other.pop", library).status_code, 422)
+        missing = upload("other.pop", library)
+        self.assertEqual(missing.status_code, 422)
+        self.assertEqual(missing.json()["missing_templates"], ["robots.pop"])
         self.assertEqual(upload("robots.pop", library.ljust(MAX_UPLOAD_BYTES)).status_code, 413)
         self.assertEqual(upload("robots.pop", b"#include other.pop\n" + library).status_code, 422)
         too_many = [("file", ("mission.pop", mission))] + [
@@ -229,6 +231,7 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         invalid = self._upload(raw.replace("TotalCount 8", "TotalCount nan").encode())
         self.assertEqual(invalid.status_code, 422)
         self.assertEqual(invalid.json()["errors"][0]["code"], "non_finite_number")
+        self.assertEqual(invalid.json()["missing_templates"], [])
         self.assertEqual(invalid.json()["warnings"][0]["code"], "unknown_attribute")
         self.assertEqual(self.client.get(self.path).json()["revisions"], [])
         revision = self._upload(raw.encode()).json()["revision"]
