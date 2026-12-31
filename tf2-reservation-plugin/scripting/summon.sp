@@ -22,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.33"
+#define PLUGIN_VERSION "1.6.34"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -119,6 +119,8 @@
 #define MVM_MAX_ENTITIES 1900
 #define MVM_MAX_RESTORE_RESTARTS 5
 #define MVM_REV_ID_LEN 16
+// Leaves room in a chat line for the reason a mission failed.
+#define MAX_MVM_MISSION_NAME_LENGTH 65
 #define MVM_POP_DIR "scripts/population"
 #define MVM_FETCH_TIMEOUT 30
 // Room for longer passwords than owners can set (64 characters), so that a
@@ -268,6 +270,8 @@ bool g_bCustomMvMGuardActive = false;
 char g_sCustomMvMStatus[16] = "stock";
 char g_sCustomMvMRevision[32];
 char g_sCustomMvMExpectedName[MAX_MAP_NAME_LENGTH + 32];
+// The name players see. Empty if the backend does not send one.
+char g_sCustomMvMName[MAX_MVM_MISSION_NAME_LENGTH];
 int g_iMvMMaxInvadersRestore;
 int g_iCustomMvMRestoreSeq = -1; // 0 for automatic recovery, positive for a backend request.
 int g_iCustomMvMRestoreRestarts = 0;
@@ -5230,6 +5234,7 @@ void ResetCustomMvMState(bool keepQuarantine = false)
         g_iCustomMvMAckSeq = g_iCustomMvMRestoreSeq;
     g_iCustomMvMRestoreSeq = -1;
     g_sCustomMvMExpectedName[0] = '\0';
+    g_sCustomMvMName[0] = '\0';
     if (!keepQuarantine)
     {
         g_sCustomMvMRevision[0] = '\0';
@@ -5251,6 +5256,9 @@ void HandleCustomMvMDirective(JSONObject directive)
     char targetMap[MAX_MAP_NAME_LENGTH];
     if (directive.HasKey("map"))
         directive.GetString("map", targetMap, sizeof(targetMap));
+    char name[MAX_MVM_MISSION_NAME_LENGTH];
+    if (directive.HasKey("name"))
+        directive.GetString("name", name, sizeof(name));
 
     g_iCustomMvMLastSeq = seq;
     g_iCustomMvMDownloadGen++;
@@ -5269,7 +5277,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (!IsMannVsMachine() || GetMvMResource() == -1)
     {
-        FailCustomMvMMission(seq, "", "failed", "Server is not currently running a Mann vs. Machine map.");
+        FailCustomMvMMission(seq, name, "", "failed", "Server is not currently running a Mann vs. Machine map.");
         return;
     }
 
@@ -5277,13 +5285,13 @@ void HandleCustomMvMDirective(JSONObject directive)
     GetCurrentMap(realMap, sizeof(realMap));
     if (!StrEqual(realMap, targetMap, false))
     {
-        FailCustomMvMMission(seq, "", "failed", "Server map does not match the selected mission map.");
+        FailCustomMvMMission(seq, name, "", "failed", "Server map does not match the selected mission map.");
         return;
     }
 
     if (StrEqual(action, "load") && IsMvMWaveRunning())
     {
-        FailCustomMvMMission(seq, "", "failed", "A wave is running. Press Load again on the reservation page to stop it.");
+        FailCustomMvMMission(seq, name, "", "failed", "A wave is running. Press Load again on the reservation page to stop it.");
         return;
     }
 
@@ -5291,7 +5299,7 @@ void HandleCustomMvMDirective(JSONObject directive)
     char sha256[65];
     if (!directive.HasKey("revision_id") || !directive.HasKey("sha256") || !directive.HasKey("size_bytes"))
     {
-        FailCustomMvMMission(seq, "", "failed", "Incomplete mission directive from backend.");
+        FailCustomMvMMission(seq, name, "", "failed", "Incomplete mission directive from backend.");
         return;
     }
     directive.GetString("revision_id", revId, sizeof(revId));
@@ -5300,7 +5308,7 @@ void HandleCustomMvMDirective(JSONObject directive)
 
     if (!IsHexRevisionId(revId) || expectedSize <= 0 || expectedSize > MVM_MAX_POPFILE_BYTES || strlen(sha256) != 64)
     {
-        FailCustomMvMMission(seq, revId, "quarantined", "Invalid revision metadata from backend.");
+        FailCustomMvMMission(seq, name, revId, "quarantined", "Invalid revision metadata from backend.");
         return;
     }
 
@@ -5325,6 +5333,7 @@ void HandleCustomMvMDirective(JSONObject directive)
     pack.WriteCell(StrEqual(action, "replace") ? 1 : 0);
     pack.WriteCell(expectedSize);
     pack.WriteString(revId);
+    pack.WriteString(name);
     pack.WriteString(realMap);
     pack.WriteString(sha256);
     pack.WriteString(tmpPath);
@@ -5343,10 +5352,12 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     bool isReplace = pack.ReadCell() != 0;
     int expectedSize = pack.ReadCell();
     char revId[32];
+    char name[MAX_MVM_MISSION_NAME_LENGTH];
     char expectedMap[MAX_MAP_NAME_LENGTH];
     char expectedSha[65];
     char tmpPath[PLATFORM_MAX_PATH];
     pack.ReadString(revId, sizeof(revId));
+    pack.ReadString(name, sizeof(name));
     pack.ReadString(expectedMap, sizeof(expectedMap));
     pack.ReadString(expectedSha, sizeof(expectedSha));
     pack.ReadString(tmpPath, sizeof(tmpPath));
@@ -5361,7 +5372,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (strlen(error) > 0 || status != HTTPStatus_OK)
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "failed", strlen(error) > 0 ? error : "Backend refused mission download.");
+        FailCustomMvMMission(seq, name, revId, "failed", strlen(error) > 0 ? error : "Backend refused mission download.");
         return;
     }
 
@@ -5369,7 +5380,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (actualSize != expectedSize || actualSize <= 0 || actualSize > MVM_MAX_POPFILE_BYTES)
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "quarantined", "Downloaded mission size verification failed.");
+        FailCustomMvMMission(seq, name, revId, "quarantined", "Downloaded mission size verification failed.");
         return;
     }
 
@@ -5377,7 +5388,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!ComputeFileSHA256(tmpPath, actualSha, sizeof(actualSha)) || !StrEqual(actualSha, expectedSha, false))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "quarantined", "Downloaded mission SHA-256 digest mismatch.");
+        FailCustomMvMMission(seq, name, revId, "quarantined", "Downloaded mission SHA-256 digest mismatch.");
         return;
     }
 
@@ -5392,14 +5403,14 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!StrEqual(realMap, expectedMap, false))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "failed", "Map changed before the custom mission finished downloading.");
+        FailCustomMvMMission(seq, name, revId, "failed", "Map changed before the custom mission finished downloading.");
         return;
     }
 
     if (!isReplace && IsMvMWaveRunning())
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "failed", "A wave started before the mission was downloaded. Press Load again on the reservation page to stop it.");
+        FailCustomMvMMission(seq, name, revId, "failed", "A wave started before the mission was downloaded. Press Load again on the reservation page to stop it.");
         return;
     }
 
@@ -5415,7 +5426,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     if (!RenameFile(finalPath, tmpPath))
     {
         DeleteFile(tmpPath);
-        FailCustomMvMMission(seq, revId, "failed", "Could not atomically stage custom mission file.");
+        FailCustomMvMMission(seq, name, revId, "failed", "Could not atomically stage custom mission file.");
         return;
     }
 
@@ -5429,6 +5440,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     EngageCustomMvMGuard();
     strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
     strcopy(g_sCustomMvMExpectedName, sizeof(g_sCustomMvMExpectedName), finalName);
+    strcopy(g_sCustomMvMName, sizeof(g_sCustomMvMName), name);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
     g_sCustomMvMError[0] = '\0';
     g_iCustomMvMAckSeq = seq;
@@ -5516,17 +5528,26 @@ void ActivateVerifiedCustomMvM(int totalWaves)
     if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 
-    AnnounceMvM(0, "Loaded custom MvM mission (%d wave%s).", totalWaves, totalWaves == 1 ? "" : "s");
+    char plural[2];
+    strcopy(plural, sizeof(plural), totalWaves == 1 ? "" : "s");
+    if (g_sCustomMvMName[0] != '\0')
+        AnnounceMvM(0, "Loaded custom mission: %s (%d wave%s).", g_sCustomMvMName, totalWaves, plural);
+    else
+        AnnounceMvM(0, "Loaded custom mission (%d wave%s).", totalWaves, plural);
     SendPlayerUpdate();
 }
 
-void FailCustomMvMMission(int seq, const char[] revId, const char[] statusValue, const char[] reason)
+// name is the mission that failed to load. An earlier one can still be playing.
+void FailCustomMvMMission(int seq, const char[] name, const char[] revId, const char[] statusValue, const char[] reason)
 {
     g_iCustomMvMAckSeq = seq;
     strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), statusValue);
     strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
-    AnnounceMvM(0, "Custom mission error: %s", reason);
+    if (name[0] != '\0')
+        AnnounceMvM(0, "Custom mission error (%s): %s", name, reason);
+    else
+        AnnounceMvM(0, "Custom mission error: %s", reason);
     SendPlayerUpdate();
 }
 
@@ -5534,7 +5555,10 @@ void QuarantineAndRestoreStock(const char[] reason)
 {
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "quarantined");
     strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
-    AnnounceMvM(0, "Custom mission quarantined (%s). Restoring stock mission.", reason);
+    if (g_sCustomMvMName[0] != '\0')
+        AnnounceMvM(0, "Custom mission quarantined: %s (%s). Restoring stock mission.", g_sCustomMvMName, reason);
+    else
+        AnnounceMvM(0, "Custom mission quarantined (%s). Restoring stock mission.", reason);
     LogError("[summon] Custom MvM mission %s quarantined: %s", g_sCustomMvMRevision, reason);
     RestoreStockMvMMission(0);
     SendPlayerUpdate();

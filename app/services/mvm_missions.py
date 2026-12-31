@@ -35,6 +35,7 @@ class DesiredMissionState:
     action: str | None = None  # "load" | "replace" | "restore" | None
     revision_id: str | None = None
     map_name: str | None = None
+    name: str | None = None
     sha256: str | None = None
     size_bytes: int = 0
     last_action_at: float = 0.0
@@ -87,6 +88,17 @@ def sanitize_display_label(filename: str | None) -> str:
     if not cleaned:
         cleaned = "mission.pop"
     return cleaned[:100]
+
+
+def mission_name(display_label: str, map_name: str) -> str:
+    """Shorten a label for chat the way the game names missions: "foo" for mvm_decoy_foo.pop."""
+    name = display_label
+    if name.lower().endswith(".pop"):
+        name = name[:-4].rstrip()
+    prefix = f"{map_name}_"
+    if name.lower().startswith(prefix.lower()):
+        name = name[len(prefix):].strip() or name
+    return name
 
 
 def _reservation_dir(reservation_id: int) -> Path:
@@ -254,6 +266,7 @@ async def set_desired_action(
     action: str,
     map_name: str,
     revision_id: str | None = None,
+    name: str | None = None,
     sha256: str | None = None,
     size_bytes: int = 0,
     now: float | None = None,
@@ -271,6 +284,7 @@ async def set_desired_action(
     state.action = action
     state.map_name = map_name
     state.revision_id = revision_id if action in ("load", "replace") else None
+    state.name = name if action in ("load", "replace") else None
     state.sha256 = sha256 if action in ("load", "replace") else None
     state.size_bytes = size_bytes if action in ("load", "replace") else 0
     state.last_action_at = time.monotonic() if now is None else now
@@ -288,6 +302,7 @@ def build_plugin_directive(reservation_number: int) -> dict | None:
         "action": state.action,
         "revision_id": state.revision_id or "",
         "map": state.map_name or "",
+        "name": state.name or "",
         "sha256": state.sha256 or "",
         "size_bytes": state.size_bytes,
     }

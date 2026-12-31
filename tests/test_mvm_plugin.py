@@ -101,10 +101,11 @@ class MvMPluginTests(unittest.TestCase):
             'tf_bot_add 1 soldier red easy'
         )
 
-    def command(self, seq, action):
+    def command(self, seq, action, **fields):
         directive = {
             "seq": seq, "action": action, "revision_id": f"{seq:016x}", "map": "mvm_decoy",
             "sha256": hashlib.sha256(self.pop).hexdigest(), "size_bytes": len(self.pop),
+            **fields,
         }
         tmp = self.dir / "reply.tmp"
         tmp.write_text(json.dumps({"success": True, "mvm_mission": directive}))
@@ -122,6 +123,23 @@ class MvMPluginTests(unittest.TestCase):
             ):
                 return report
         self.fail(f"Expected {seq} {status}, last heartbeat was {report}")
+
+    def wait_for_message(self, message):
+        for _ in range(20):
+            log = self.docker("logs", self.container)
+            if "[summon] " + message in log:
+                return
+            time.sleep(0.5)
+        lines = [line for line in log.splitlines() if "ustom mission" in line]
+        self.fail(f"Expected {message!r}, got {lines}")
+
+    def switch_to_unexpected_file(self, playing):
+        # TF2 only switches to a file that exists.
+        folder = "tf/scripts/population/mvm_decoy_summon_"
+        self.docker(
+            "exec", self.container, "cp", f"{folder}{playing:016x}.pop", f"{folder}{'f' * 16}.pop"
+        )
+        self.rcon(f"tf_mvm_popfile mvm_decoy_summon_{'f' * 16}")
 
     def check_guard(self, active, cheats_guarded=False):
         result = self.rcon("sm_summon_rcon_command 76561198000000001 tf_bot_quota")
@@ -177,6 +195,30 @@ class MvMPluginTests(unittest.TestCase):
         self.assertEqual(stock["mvm_popfile"], "mvm_decoy_advanced")
         self.assertNotIn("mvm_custom_revision", stock)
         self.check_guard(False)
+
+    def test_messages_name_the_mission(self):
+        self.command(1, "load", name="playing 100%s")
+        self.wait_for(1, "active")
+        self.wait_for_message("Loaded custom mission: playing 100%s (1 wave).")
+        # A failed load names the mission that failed, not the one still playing.
+        self.command(2, "load", name="other", map="mvm_coaltown")
+        self.wait_for(2, "failed", f"mvm_decoy_summon_{1:016x}")
+        self.wait_for_message("Custom mission error (other): Server map does not match")
+        self.switch_to_unexpected_file(1)
+        self.wait_for(2, "quarantined", "mvm_decoy")
+        self.wait_for_message("Custom mission quarantined: playing 100%s (TF2 ")
+
+        # Older backends send no name.
+        self.command(3, "load")
+        self.wait_for(3, "active")
+        self.wait_for_message("Loaded custom mission (1 wave).")
+        self.command(4, "load", sha256="0" * 64)
+        self.wait_for(4, "quarantined")
+        self.wait_for_message("Custom mission error: Downloaded mission SHA-256")
+        # Names too long for a chat line are cut between characters.
+        self.command(5, "load", name="ミ" * 100)
+        self.wait_for(5, "active")
+        self.wait_for_message("Loaded custom mission: " + "ミ" * 21 + " (1 wave).")
 
     def test_quarantine_releases_only_the_mission_guard(self):
         self.command(1, "load")

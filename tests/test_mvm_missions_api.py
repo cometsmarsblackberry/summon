@@ -458,6 +458,17 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         self._upload(name="b.pop")
         self.assertNotIn(second, self._stored())
 
+    async def test_server_is_told_the_mission_name(self):
+        rev = self._upload(name="mvm_decoy_Foo Bar.pop").json()["revision"]["revision_id"]
+        self._action("load", rev)
+        self.assertEqual(self._heartbeat("stock", 0)["name"], "Foo Bar")
+        for label, name in (
+            ("MVM_Decoy_foo.POP", "foo"), ("foo.pop", "foo"), ("mvm_decoy.pop", "mvm_decoy"),
+            ("mvm_decoy_.pop", "mvm_decoy_"), ("mvm_decoy2_foo.pop", "mvm_decoy2_foo"),
+            ("ミッション.pop", "ミッション"), ("pop", "pop"),
+        ):
+            self.assertEqual(mvm_missions.mission_name(label, "mvm_decoy"), name)
+
     async def test_different_names_stay_different_missions(self):
         for name in ("ミッション一.pop", "ミッション二.pop", "a!.pop", "a?.pop"):
             self.assertEqual(self._upload(name=name).json()["revision"]["display_label"], name)

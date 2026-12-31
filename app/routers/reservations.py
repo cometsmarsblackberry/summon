@@ -1384,6 +1384,7 @@ async def _apply_mvm_mission_action(
     from app.services.mvm_missions import (
         cooldown_remaining,
         is_valid_revision_id,
+        mission_name,
         read_revision_bytes,
         set_desired_action,
     )
@@ -1442,6 +1443,7 @@ async def _apply_mvm_mission_action(
         action=action,
         map_name=real_map,
         revision_id=rev.revision_id,
+        name=mission_name(rev.display_label, rev.map_name),
         sha256=rev.sha256,
         size_bytes=rev.size_bytes,
     )
