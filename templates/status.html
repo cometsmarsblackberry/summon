@@ -1578,10 +1578,16 @@
             <div x-show="commandResult" x-cloak class="mt-3 rounded border px-3 py-2 text-sm"
                 :class="commandResult?.ok ? 'border-green-200 bg-green-50' : 'border-red-200 bg-red-50'">
                 <div class="flex items-center justify-between gap-2">
-                    <span class="font-medium"
+                    <span class="shrink-0 font-medium"
                         :class="commandResult?.ok ? 'text-green-800' : 'text-red-800'"
                         x-text="commandResult?.ok ? {{ _('status.command_succeeded') | tojson | forceescape }} : {{ _('status.command_failed') | tojson | forceescape }}"></span>
-                    <code class="min-w-0 truncate text-xs text-slate-500" x-text="commandResult?.command || ''"></code>
+                    <span class="flex min-w-0 items-center gap-2">
+                        <code class="min-w-0 truncate text-xs text-slate-500" x-text="commandResult?.command || ''"></code>
+                        <!-- Without commands to run, the message explains why the input is disabled, so it stays. -->
+                        <button type="button" x-show="serverCommandsAvailable" @click="commandResult = null"
+                            aria-label="{{ _('status.command_close') }}" title="{{ _('status.command_close') }}"
+                            class="-my-1 -mr-1.5 shrink-0 rounded px-1.5 py-1 text-lg leading-none text-slate-500 hover:text-slate-800">&times;</button>
+                    </span>
                 </div>
                 <pre class="mt-2 whitespace-pre-wrap break-words font-sans text-xs text-slate-700"
                     x-text="commandResult?.output || {{ _('status.command_no_output') | tojson | forceescape }}"></pre>

@@ -187,6 +187,7 @@
         "command_succeeded": "Lệnh đã hoàn tất",
         "command_failed": "Lệnh thất bại",
         "command_no_output": "Không có đầu ra.",
+        "command_close": "Đóng",
         "command_interface_unavailable": "Giao diện lệnh máy chủ không khả dụng.",
         "kick_player": "Đuổi người chơi",
         "admin_viewing": "Đang xem với tư cách quản trị viên — thuộc về {owner}",

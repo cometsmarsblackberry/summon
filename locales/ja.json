@@ -187,6 +187,7 @@
         "command_succeeded": "コマンド完了",
         "command_failed": "コマンド失敗",
         "command_no_output": "出力はありません。",
+        "command_close": "閉じる",
         "command_interface_unavailable": "サーバーコマンドインターフェースを利用できません。",
         "kick_player": "プレイヤーをキック",
         "admin_viewing": "管理者として表示中 — 所有者: {owner}",

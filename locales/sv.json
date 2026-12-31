@@ -187,6 +187,7 @@
         "command_succeeded": "Kommandot slutfördes",
         "command_failed": "Kommandot misslyckades",
         "command_no_output": "Ingen utdata.",
+        "command_close": "Stäng",
         "command_interface_unavailable": "Serverns kommandogränssnitt är inte tillgängligt.",
         "kick_player": "Sparka spelare",
         "admin_viewing": "Visar som administratör — ägs av {owner}",

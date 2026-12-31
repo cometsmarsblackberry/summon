@@ -187,6 +187,7 @@
         "command_succeeded": "명령어 완료",
         "command_failed": "명령어 실패",
         "command_no_output": "출력 없음.",
+        "command_close": "닫기",
         "command_interface_unavailable": "서버 명령어 인터페이스를 사용할 수 없습니다.",
         "kick_player": "플레이어 추방",
         "admin_viewing": "관리자로 보는 중 — 소유자: {owner}",

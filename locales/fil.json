@@ -187,6 +187,7 @@
         "command_succeeded": "Natapos ang command",
         "command_failed": "Nabigo ang command",
         "command_no_output": "Walang output.",
+        "command_close": "Isara",
         "command_interface_unavailable": "Hindi available ang interface ng server command.",
         "kick_player": "I-kick ang manlalaro",
         "admin_viewing": "Tinitingnan bilang admin — pagmamay-ari ni {owner}",

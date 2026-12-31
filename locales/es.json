@@ -187,6 +187,7 @@
         "command_succeeded": "Comando completado",
         "command_failed": "El comando falló",
         "command_no_output": "Sin salida.",
+        "command_close": "Cerrar",
         "command_interface_unavailable": "La interfaz de comandos del servidor no está disponible.",
         "kick_player": "Expulsar jugador",
         "admin_viewing": "Viendo como administrador — propiedad de {owner}",

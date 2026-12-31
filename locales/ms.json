@@ -187,6 +187,7 @@
         "command_succeeded": "Arahan selesai",
         "command_failed": "Arahan gagal",
         "command_no_output": "Tiada output.",
+        "command_close": "Tutup",
         "command_interface_unavailable": "Antara muka arahan pelayan tidak tersedia.",
         "kick_player": "Buang pemain",
         "admin_viewing": "Melihat sebagai pentadbir — milik {owner}",

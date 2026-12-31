@@ -187,6 +187,7 @@
         "command_succeeded": "คำสั่งเสร็จสิ้น",
         "command_failed": "คำสั่งล้มเหลว",
         "command_no_output": "ไม่มีผลลัพธ์",
+        "command_close": "ปิด",
         "command_interface_unavailable": "ไม่สามารถใช้ระบบคำสั่งเซิร์ฟเวอร์ได้",
         "kick_player": "นำผู้เล่นออก",
         "admin_viewing": "กำลังดูในฐานะผู้ดูแล — เจ้าของคือ {owner}",

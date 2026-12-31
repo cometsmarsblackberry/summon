@@ -187,6 +187,7 @@
         "command_succeeded": "Komento suoritettu",
         "command_failed": "Komento epäonnistui",
         "command_no_output": "Ei tulostetta.",
+        "command_close": "Sulje",
         "command_interface_unavailable": "Palvelinkomentojen käyttöliittymä ei ole saatavilla.",
         "kick_player": "Potki pelaaja",
         "admin_viewing": "Katsotaan ylläpitäjänä — omistaja {owner}",

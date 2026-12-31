@@ -202,6 +202,7 @@
         "command_succeeded": "Command completed",
         "command_failed": "Command failed",
         "command_no_output": "No output.",
+        "command_close": "Close",
         "command_interface_unavailable": "The server command interface is unavailable.",
         "kick_player": "Kick player",
         "tomorrow_at": "tomorrow at {time}",
