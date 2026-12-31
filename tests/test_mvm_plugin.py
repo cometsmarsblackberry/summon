@@ -220,6 +220,38 @@ class MvMPluginTests(unittest.TestCase):
         self.wait_for(5, "active")
         self.wait_for_message("Loaded custom mission: " + "ミ" * 21 + " (1 wave).")
 
+    def test_failed_load_keeps_track_of_the_mission_still_playing(self):
+        playing = f"mvm_decoy_summon_{1:016x}"
+        self.command(1, "load")
+        self.wait_for(1, "active")
+        # One failure reports no revision, the other its own.
+        self.command(2, "load", map="mvm_coaltown")
+        self.assertNotIn("mvm_custom_revision", self.wait_for(2, "failed", playing))
+        self.command(3, "load", sha256="0" * 64)
+        report = self.wait_for(3, "quarantined", playing)
+        self.assertEqual(report["mvm_custom_revision"], f"{3:016x}")
+        self.check_guard(True)
+
+        self.switch_to_unexpected_file(1)
+        report = self.wait_for(3, "quarantined", "mvm_decoy")
+        self.assertEqual(report["mvm_custom_revision"], f"{1:016x}")
+        self.assertIn("unexpected", report["mvm_custom_error"])
+        self.check_guard(False)
+
+    def test_mission_starts_after_a_later_one_failed_to_load(self):
+        # TF2 counts no waves until somebody has joined.
+        self.rcon("tf_bot_quota 0; tf_bot_kick all; changelevel mvm_decoy")
+        time.sleep(15)
+        self.command(1, "load")
+        self.assertEqual(self.wait_for(1, "selected")["mvm_max_waves"], 0)
+        self.command(2, "load", map="mvm_coaltown")
+        self.wait_for(2, "failed")
+        self.rcon("tf_bot_add 1 soldier red easy")
+        report = self.wait_for(2, "active")
+        self.assertEqual(report["mvm_custom_revision"], f"{1:016x}")
+        self.assertNotIn("mvm_custom_error", report)
+        self.check_guard(True)
+
     def test_quarantine_releases_only_the_mission_guard(self):
         self.command(1, "load")
         self.wait_for(1, "active")

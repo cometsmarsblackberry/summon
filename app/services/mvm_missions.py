@@ -356,10 +356,13 @@ def record_plugin_mvm_status(
     if status in ("selected", "active") and revision_status not in ("selected", "applied"):
         return None
     if status in ("selected", "active", "quarantined"):
-        if state.action == "restore" or (
-            state.revision_id and mvm_custom_revision != state.revision_id
-        ):
+        if state.action == "restore":
             return None
+        if state.revision_id and mvm_custom_revision != state.revision_id:
+            # A server that could not load a mission still plays the one before it.
+            if state.mvm_custom_status != "failed" or not mvm_custom_revision:
+                return None
+            state.revision_id = mvm_custom_revision
         if ack == state.mvm_ack_seq:
             if state.mvm_custom_status in ("stock", "quarantined"):
                 return None

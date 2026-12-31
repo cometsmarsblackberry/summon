@@ -279,6 +279,11 @@ int g_iCustomMvMAckSeq = 0;
 int g_iCustomMvMLastSeq = 0;
 int g_iCustomMvMDownloadGen = 0;
 char g_sCustomMvMError[256];
+// The last mission that could not be loaded. Reported in place of the above,
+// which stays with the mission that is still playing.
+char g_sCustomMvMFailedStatus[16];
+char g_sCustomMvMFailedRevision[32];
+char g_sCustomMvMFailedError[256];
 Handle g_hCustomMvMVerifyTimer = INVALID_HANDLE;
 Handle g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
 
@@ -750,11 +755,10 @@ void SendPlayerUpdate()
         body.SetInt("mvm_max_waves", GetMvMWaveTotal());
         body.SetBool("mvm_between_waves", !IsMvMWaveRunning());
     }
-    if (g_sCustomMvMRevision[0] != '\0')
-        body.SetString("mvm_custom_revision", g_sCustomMvMRevision);
-    body.SetString("mvm_custom_status", g_sCustomMvMStatus);
-    if (g_sCustomMvMError[0] != '\0')
-        body.SetString("mvm_custom_error", g_sCustomMvMError);
+    if (g_sCustomMvMFailedStatus[0] != '\0')
+        AddCustomMvMToPlayerUpdate(body, g_sCustomMvMFailedRevision, g_sCustomMvMFailedStatus, g_sCustomMvMFailedError);
+    else
+        AddCustomMvMToPlayerUpdate(body, g_sCustomMvMRevision, g_sCustomMvMStatus, g_sCustomMvMError);
     body.SetInt("mvm_ack_seq", g_iCustomMvMAckSeq);
 
     // Send HTTP POST
@@ -766,6 +770,15 @@ void SendPlayerUpdate()
     request.SetHeader("Content-Type", "application/json");
     request.Post(body, OnPlayerUpdateResponse);
     delete body;
+}
+
+void AddCustomMvMToPlayerUpdate(JSONObject body, const char[] revision, const char[] statusValue, const char[] error)
+{
+    if (revision[0] != '\0')
+        body.SetString("mvm_custom_revision", revision);
+    body.SetString("mvm_custom_status", statusValue);
+    if (error[0] != '\0')
+        body.SetString("mvm_custom_error", error);
 }
 
 void AddPasswordToPlayerUpdate(JSONObject body, const char[] key, ConVar password)
@@ -5240,6 +5253,7 @@ void ResetCustomMvMState(bool keepQuarantine = false)
         g_sCustomMvMRevision[0] = '\0';
         strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "stock");
         g_sCustomMvMError[0] = '\0';
+        g_sCustomMvMFailedStatus[0] = '\0';
     }
 }
 
@@ -5443,6 +5457,7 @@ public void OnCustomMvMDownloaded(HTTPStatus status, DataPack pack, const char[]
     strcopy(g_sCustomMvMName, sizeof(g_sCustomMvMName), name);
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
     g_sCustomMvMError[0] = '\0';
+    g_sCustomMvMFailedStatus[0] = '\0';
     g_iCustomMvMAckSeq = seq;
 
     ServerCommand("tf_mvm_popfile \"%s\"", finalName);
@@ -5524,6 +5539,7 @@ void ActivateVerifiedCustomMvM(int totalWaves)
     g_bCustomMvMActive = true;
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "active");
     g_sCustomMvMError[0] = '\0';
+    g_sCustomMvMFailedStatus[0] = '\0';
 
     if (g_hCustomMvMWatchdogTimer == INVALID_HANDLE)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
@@ -5541,9 +5557,9 @@ void ActivateVerifiedCustomMvM(int totalWaves)
 void FailCustomMvMMission(int seq, const char[] name, const char[] revId, const char[] statusValue, const char[] reason)
 {
     g_iCustomMvMAckSeq = seq;
-    strcopy(g_sCustomMvMRevision, sizeof(g_sCustomMvMRevision), revId);
-    strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), statusValue);
-    strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
+    strcopy(g_sCustomMvMFailedRevision, sizeof(g_sCustomMvMFailedRevision), revId);
+    strcopy(g_sCustomMvMFailedStatus, sizeof(g_sCustomMvMFailedStatus), statusValue);
+    strcopy(g_sCustomMvMFailedError, sizeof(g_sCustomMvMFailedError), reason);
     if (name[0] != '\0')
         AnnounceMvM(0, "Custom mission error (%s): %s", name, reason);
     else
@@ -5555,6 +5571,7 @@ void QuarantineAndRestoreStock(const char[] reason)
 {
     strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "quarantined");
     strcopy(g_sCustomMvMError, sizeof(g_sCustomMvMError), reason);
+    g_sCustomMvMFailedStatus[0] = '\0';
     if (g_sCustomMvMName[0] != '\0')
         AnnounceMvM(0, "Custom mission quarantined: %s (%s). Restoring stock mission.", g_sCustomMvMName, reason);
     else

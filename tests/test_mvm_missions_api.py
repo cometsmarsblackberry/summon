@@ -469,6 +469,38 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(mvm_missions.mission_name(label, "mvm_decoy"), name)
 
+    async def test_failed_load_keeps_track_of_the_mission_still_playing(self):
+        playing = self._upload(name="playing.pop").json()["revision"]["revision_id"]
+        other = self._upload(name="other.pop").json()["revision"]["revision_id"]
+
+        def status(revision):
+            revisions = self.client.get(self.path).json()["revisions"]
+            return next(rev["status"] for rev in revisions if rev["revision_id"] == revision)
+
+        def fail():
+            seq = self._action("load", other).json()["seq"]
+            # The error belongs to the mission that was asked for.
+            self._heartbeat("failed", seq, error="A wave is running.")
+            live = self.client.get(self.path).json()["live"]
+            self.assertEqual((live["status"], live["desired_revision"]), ("failed", other))
+            return seq
+
+        with patch.object(mvm_missions, "ACTION_COOLDOWN_SECONDS", 0.0):
+            # Nobody was on the server yet, so the mission starts after the failed load.
+            self._heartbeat("selected", self._action("load", playing).json()["seq"], playing)
+            seq = fail()
+            for _ in range(2):
+                self.assertIsNone(self._heartbeat("active", seq, playing))
+                live = self.client.get(self.path).json()["live"]
+                self.assertEqual((live["status"], live["custom_revision"]), ("active", playing))
+                self.assertEqual(status(playing), "applied")
+
+            seq = fail()
+            restore = self._heartbeat("quarantined", seq, playing, "Server entity limit exceeded.")
+        self.assertEqual(restore["action"], "restore")
+        self.assertEqual(status(playing), "quarantined")
+        self.assertNotEqual(status(other), "quarantined")
+
     async def test_different_names_stay_different_missions(self):
         for name in ("ミッション一.pop", "ミッション二.pop", "a!.pop", "a?.pop"):
             self.assertEqual(self._upload(name=name).json()["revision"]["display_label"], name)
