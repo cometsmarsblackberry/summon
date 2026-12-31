@@ -532,6 +532,10 @@
         "cmd_config": "Lataa liigan asetus",
         "cmd_restart": "Aloita ottelu alusta",
         "cmd_command": "Suorita palvelinkomento",
+        "cmd_wave": "Vaihda aalto",
+        "cmd_mission": "Vaihda tehtävä",
+        "cmd_addcash": "Anna RED-joukkueelle rahaa",
+        "cmd_panic": "Tuhoa kaikki robotit ja tankit",
         "cmd_end": "Lopeta varaus etuajassa",
         "cmd_cancel": "Pysäytä lopetuksen lähtölaskenta",
         "reserve_your_own": "Varaa oma palvelin osoitteessa {site}"

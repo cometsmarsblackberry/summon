@@ -93,6 +93,19 @@ class MotdPageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'<td class="command">{command}</td>', html)
         self.assertIn("Reservation owner", html)
 
+    async def test_lists_mvm_commands_only_on_mvm_maps(self):
+        commands = ("!wave &lt;number&gt;", "!mission [name]",
+                    "!addcash &lt;amount&gt;", "!panic")
+
+        html = await self.render()
+        for command in commands:
+            self.assertNotIn(command, html)
+
+        await self.report(map="mvm_decoy")
+        html = await self.render()
+        for command in commands:
+            self.assertIn(f'<td class="command">{command}</td>', html)
+
     async def test_names_the_site_from_base_url_not_the_host_header(self):
         with patch.object(motd.get_settings(), "base_url", "https://reserve.example"):
             html = await self.render()

@@ -532,6 +532,10 @@
         "cmd_config": "Mag-load ng config ng liga",
         "cmd_restart": "I-restart ang match",
         "cmd_command": "Magpatakbo ng server command",
+        "cmd_wave": "Palitan ang wave",
+        "cmd_mission": "Palitan ang misyon",
+        "cmd_addcash": "Bigyan ng pera ang RED",
+        "cmd_panic": "Wasakin ang lahat ng robot at tangke",
         "cmd_end": "Tapusin nang maaga ang reservation",
         "cmd_cancel": "Ihinto ang countdown ng pagtatapos",
         "reserve_your_own": "Magpareserba ng sariling server sa {site}"

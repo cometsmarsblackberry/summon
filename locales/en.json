@@ -532,6 +532,10 @@
         "cmd_config": "Load a league config",
         "cmd_restart": "Restart the match",
         "cmd_command": "Run a server command",
+        "cmd_wave": "Change the wave",
+        "cmd_mission": "Change the mission",
+        "cmd_addcash": "Give RED cash",
+        "cmd_panic": "Destroy all robots and tanks",
         "cmd_end": "End the reservation early",
         "cmd_cancel": "Stop the end countdown",
         "reserve_your_own": "Reserve your own server at {site}"

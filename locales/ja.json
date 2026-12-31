@@ -532,6 +532,10 @@
         "cmd_config": "リーグ設定を読み込む",
         "cmd_restart": "試合をリスタート",
         "cmd_command": "サーバーコマンドを実行",
+        "cmd_wave": "ウェーブを変更",
+        "cmd_mission": "ミッションを変更",
+        "cmd_addcash": "REDにキャッシュを付与",
+        "cmd_panic": "すべてのロボットとタンクを破壊",
         "cmd_end": "予約を早めに終了",
         "cmd_cancel": "終了カウントダウンを停止",
         "reserve_your_own": "{site}で自分のサーバーを予約できます"

@@ -97,7 +97,14 @@
         </div>
 
         {#- Players with cl_disablehtmlmotd 1 get the text MOTD written by the
-            TF2 image's entrypoint.sh instead; keep both lists in step. -#}
+            TF2 image's entrypoint.sh instead, and !help lists commands in chat
+            (ShowHelp in summon.sp); keep the lists in step. -#}
+        {% set mvm_commands = [
+            ('!wave <number>', _('motd.cmd_wave')),
+            ('!mission [name]', _('motd.cmd_mission')),
+            ('!addcash <amount>', _('motd.cmd_addcash')),
+            ('!panic', _('motd.cmd_panic')),
+        ] if (reservation.current_map or reservation.first_map or '').startswith('mvm_') else [] %}
         {% set command_groups = [
             (_('motd.commands_everyone'), [
                 ('!who', _('motd.cmd_who')),
@@ -112,7 +119,7 @@
                 ('!cmd <command>', _('motd.cmd_command')),
                 ('!end', _('motd.cmd_end')),
                 ('!cancel', _('motd.cmd_cancel')),
-            ]),
+            ] + mvm_commands),
         ] %}
         <div class="info-card">
             <p class="commands-heading">{{ _('motd.commands_title') }}</p>

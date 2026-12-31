@@ -532,6 +532,10 @@
         "cmd_config": "Ladda en ligakonfiguration",
         "cmd_restart": "Starta om matchen",
         "cmd_command": "Kör ett serverkommando",
+        "cmd_wave": "Byt våg",
+        "cmd_mission": "Byt uppdrag",
+        "cmd_addcash": "Ge RED pengar",
+        "cmd_panic": "Förstör alla robotar och stridsvagnar",
         "cmd_end": "Avsluta bokningen i förtid",
         "cmd_cancel": "Stoppa nedräkningen till avslut",
         "reserve_your_own": "Boka en egen server på {site}"

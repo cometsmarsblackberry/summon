@@ -532,6 +532,10 @@
         "cmd_config": "리그 설정 불러오기",
         "cmd_restart": "경기 재시작",
         "cmd_command": "서버 명령어 실행",
+        "cmd_wave": "웨이브 변경",
+        "cmd_mission": "임무 변경",
+        "cmd_addcash": "RED 팀에 현금 지급",
+        "cmd_panic": "모든 로봇과 탱크 파괴",
         "cmd_end": "예약 조기 종료",
         "cmd_cancel": "종료 카운트다운 중지",
         "reserve_your_own": "{site}에서 나만의 서버를 예약하세요"

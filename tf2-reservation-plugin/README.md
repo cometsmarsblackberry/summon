@@ -49,6 +49,7 @@ command begins with `sm_`.
 
 | Chat command | Description |
 | --- | --- |
+| `!help` | List the commands that the player can use on this map in chat. The reservation owner also gets the owner commands. |
 | `!reservation`, `!res`, `!who` | Show the reservation number, owner, and time remaining. |
 | `!config`, `!cfg` | Show the current competitive config. Only the reservation owner can load one. |
 | `!pause` | Pause the game. Repeating it keeps the game paused. |
@@ -106,6 +107,11 @@ owner and to administrators with the SourceMod RCON flag, and accepts only a
 plain ID from them. The owner's use counts as an
 [owner command](#owner-command-allowlist), with the same safeguards. Configs
 and the server console can still use both names freely.
+
+`!help` replaces SourceMod's command in chat for everyone, administrators
+included. `sm_help` typed in the console and `sm_searchcmd` still list every
+registered command. `!help` needs the standard `adminhelp.smx`, which registers
+the command.
 
 If another plugin has already registered `sm_command` or `sm_cmd`, Summon leaves
 that entry point to the other plugin and the remaining command aliases continue

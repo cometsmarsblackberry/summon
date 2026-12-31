@@ -532,6 +532,10 @@
         "cmd_config": "Muatkan konfigurasi liga",
         "cmd_restart": "Mulakan semula perlawanan",
         "cmd_command": "Jalankan arahan pelayan",
+        "cmd_wave": "Tukar gelombang",
+        "cmd_mission": "Tukar misi",
+        "cmd_addcash": "Beri wang kepada RED",
+        "cmd_panic": "Musnahkan semua robot dan kereta kebal",
         "cmd_end": "Tamatkan tempahan lebih awal",
         "cmd_cancel": "Hentikan kiraan detik tamat",
         "reserve_your_own": "Tempah pelayan anda sendiri di {site}"

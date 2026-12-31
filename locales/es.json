@@ -532,6 +532,10 @@
         "cmd_config": "Carga una configuración de liga",
         "cmd_restart": "Reinicia la partida",
         "cmd_command": "Ejecuta un comando del servidor",
+        "cmd_wave": "Cambia la oleada",
+        "cmd_mission": "Cambia la misión",
+        "cmd_addcash": "Da dinero a RED",
+        "cmd_panic": "Destruye todos los robots y tanques",
         "cmd_end": "Termina la reserva antes de tiempo",
         "cmd_cancel": "Cancela la cuenta regresiva de fin",
         "reserve_your_own": "Reserva tu propio servidor en {site}"

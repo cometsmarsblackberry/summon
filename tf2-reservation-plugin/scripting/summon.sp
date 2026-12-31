@@ -22,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.30"
+#define PLUGIN_VERSION "1.6.32"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -437,6 +437,10 @@ public void OnPluginStart()
     if (!AddCommandListener(Listener_OwnerMap, "sm_map"))
     {
         LogError("[summon] Failed to register sm_map command listener; owners must use !changemap");
+    }
+    if (!AddCommandListener(Listener_Help, "sm_help"))
+    {
+        LogError("[summon] Failed to register sm_help command listener; !help shows SourceMod's command list");
     }
 
     // The Whitelist Downloader plugin registers these two names for every
@@ -2458,6 +2462,20 @@ public Action Listener_WhitelistId(int client, const char[] command, int args)
     return Plugin_Stop;
 }
 
+public Action Listener_Help(int client, const char[] command, int args)
+{
+    // SourceMod prints every registered command to the console, most of them
+    // useless to players. Keep that for sm_help typed in the console.
+    if (client == 0 || GetCmdReplySource() != SM_REPLY_TO_CHAT)
+        return Plugin_Continue;
+
+    if (client < 1 || client > MaxClients || !IsClientInGame(client) || IsFakeClient(client))
+        return Plugin_Stop;
+
+    ShowHelp(client);
+    return Plugin_Stop;
+}
+
 Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
 {
     if (args < 1)
@@ -2994,6 +3012,46 @@ public Action Command_Reservation(int client, int args)
     PrintToChat(client, "\x01[\x07FF6600Summon\x01] Time remaining: \x0799FF99%s", timeRemaining);
 
     return Plugin_Handled;
+}
+
+// Lists the commands that the player can use here. The MOTD has a similar list.
+void ShowHelp(int client)
+{
+    ConVar pausable = FindConVar("sv_pausable");
+    if (pausable != null && pausable.BoolValue)
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x0799FF99!who\x01: reservation info. \x0799FF99!pause\x01, \x0799FF99!unpause\x01: pause the game.");
+    else
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x0799FF99!who\x01: reservation info.");
+
+    if (IsPluginRunning("sdrconnect.smx"))
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x0799FF99!sdr\x01: reconnect through Steam Datagram Relay.");
+
+    // MGEMod disables itself on maps that are not MGE maps.
+    if (IsPluginRunning("mge.smx"))
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x0799FF99!mgehelp\x01: MGE commands.");
+
+    if (!IsOwner(client))
+        return;
+
+    PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x0799FF99!admin\x01: owner menu. \x0799FF99!map <name>\x01: change the map. \x0799FF99!config [name]\x01: load a config.");
+    PrintToChat(
+        client,
+        "\x01[\x07FF6600Summon\x01] \x0799FF99!restart\x01: restart the match. \x0799FF99!cmd <command>\x01: run a server command. \x0799FF99%s\x01: %s.",
+        g_bEndCountdownActive ? "!cancel" : "!end",
+        g_bEndCountdownActive ? "stop the end countdown" : "end the reservation"
+    );
+
+    if (IsMannVsMachine() && GetMvMResource() != -1)
+    {
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] Waves: \x0799FF99!wave <number>\x01, \x0799FF99!wave_start\x01, \x0799FF99!wave_restart\x01. Missions: \x0799FF99!mission [name]\x01.");
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] Cash: \x0799FF99!addcash\x01, \x0799FF99!removecash\x01, \x0799FF99!collect_cash\x01. Robots: \x0799FF99!panic\x01, \x0799FF99!kill_tank\x01.");
+    }
+}
+
+bool IsPluginRunning(const char[] fileName)
+{
+    Handle plugin = FindPluginByFile(fileName);
+    return plugin != null && GetPluginStatus(plugin) == Plugin_Running;
 }
 
 void ShowOwnerAdminMenu(int client)
