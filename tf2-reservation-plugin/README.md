@@ -71,6 +71,7 @@ countdown. Both commands also support SourceMod's silent `/pause` and
 | `!config [name]`, `!cfg [name]` | Load an approved competitive config. With no name, show the current config and open the league/config menu. |
 | `!config auto` | Turn on [Auto config](#auto-config). The league menu lists it too. |
 | `!restart` | Open a menu to restart the tournament, game, or round. |
+| `!whitelist_id <id>` | Load an item whitelist from whitelist.tf by ID, which also restarts the tournament. Needs the Whitelist Downloader plugin. |
 | `!command <command> [arguments...]`, `!cmd ...`, `!rcon ...` | Run a command from the reservation-owner allowlist. `exec <config>` is accepted too and loads the config like `!config`. |
 
 These work only on [Mann vs. Machine](#mann-vs-machine) maps:
@@ -99,6 +100,13 @@ behavior; otherwise, `!who` shows reservation information and the other aliases
 are routed through Summon's reservation-owner checks. The aliases therefore
 require the standard SourceMod plugins that register them. Use `!reservation`,
 `!changemap`, or `!command`/`!cmd` as the collision-free alternatives.
+
+The Whitelist Downloader plugin registers `sm_whitelist_id` and
+`tftrue_whitelist_id` for every player. Summon limits both to the reservation
+owner and to administrators with the SourceMod RCON flag, and accepts only a
+plain ID from them. The owner's use counts as an
+[owner command](#owner-command-allowlist), with the same safeguards. Configs
+and the server console can still use both names freely.
 
 If another plugin has already registered `sm_command` or `sm_cmd`, Summon leaves
 that entry point to the other plugin and the remaining command aliases continue
@@ -348,6 +356,9 @@ Owner-command execution has the following safeguards:
   notify ConVar, so the engine announces every change in chat, including
   changes made by configs. Players cannot see who watches SourceTV, so a
   shorter delay would otherwise go unnoticed.
+- `sm_whitelist_id` takes one whitelist.tf ID of up to 64 letters, numbers,
+  and underscores. The Whitelist Downloader plugin puts the ID into a file
+  path and a server command without checking it.
 - `tf_mvm_defenders_team_size` may only read the current size or set one whole
   number from 1 to 10.
 - `sv_cheats` lets every player create entities and run scripts. On Valve's

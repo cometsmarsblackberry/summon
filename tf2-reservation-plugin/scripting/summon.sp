@@ -4,7 +4,7 @@
  * Provides in-game reservation management for TF2 servers
  * Commands: !admin, !reservation, !res, !who, !end, !cancel,
  *           !changemap, !map, !config, !cfg, !restart, !command, !cmd, !rcon,
- *           !pause, !unpause
+ *           !whitelist_id, !pause, !unpause
  *           On Mann vs. Machine maps: !mvm, !wave, !wave_start, !wave_restart,
  *           !addcash, !removecash, !collect_cash, !panic, !kill_tank,
  *           !mission
@@ -22,13 +22,14 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.29"
+#define PLUGIN_VERSION "1.6.31"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
 #define END_COUNTDOWN_SECONDS 10
 #define OWNER_COMMAND_COOLDOWN 1.0
 #define OWNER_COMMAND_CONFIG "configs/summon_owner_commands.cfg"
+#define OWNER_WHITELIST_COMMAND "sm_whitelist_id"
 // Every log receiver gets a copy of each log line, so their number is capped.
 #define MAX_OWNER_LOG_ADDRESSES 4
 // Owners may name a log receiver by host name.
@@ -474,6 +475,14 @@ public void OnPluginStart()
     if (!AddCommandListener(Listener_OwnerMap, "sm_map"))
     {
         LogError("[summon] Failed to register sm_map command listener; owners must use !changemap");
+    }
+
+    // The Whitelist Downloader plugin registers these two names for every
+    // player, and checks neither who runs them nor the ID.
+    bool isWhitelistGuarded = AddCommandListener(Listener_WhitelistId, OWNER_WHITELIST_COMMAND);
+    if (!AddCommandListener(Listener_WhitelistId, "tftrue_whitelist_id") || !isWhitelistGuarded)
+    {
+        LogError("[summon] Failed to register whitelist command listeners; every player can load a whitelist");
     }
 
     // Register RCON commands (called by agent)
@@ -1670,7 +1679,7 @@ bool AreOwnerCommandArgumentsAllowed(
         return false;
     }
 
-    if (StrEqual(operation, "sm_whitelist_id"))
+    if (StrEqual(operation, OWNER_WHITELIST_COMMAND))
     {
         if (valueArgumentCount == 0 || (valueArgumentCount == 1 && IsPlainIdentifier(firstValue, 64)))
             return true;
@@ -2472,6 +2481,60 @@ public Action Listener_OwnerMap(int client, const char[] command, int args)
     return Plugin_Stop;
 }
 
+// The Whitelist Downloader plugin puts the ID into a file path and a server
+// command as it is, so no player may pass anything but a plain ID.
+public Action Listener_WhitelistId(int client, const char[] command, int args)
+{
+    // Configs load their whitelist this way, and owner commands that passed
+    // the checks arrive here again.
+    if (client == 0)
+        return Plugin_Continue;
+
+    if (client < 1 || client > MaxClients || !IsClientInGame(client) || IsFakeClient(client))
+        return Plugin_Stop;
+
+    // The last argument must stay true. The command is registered without
+    // admin flags, and CheckCommandAccess would otherwise use those instead
+    // of ADMFLAG_RCON and let everyone through.
+    bool isAdmin = CheckCommandAccess(client, OWNER_WHITELIST_COMMAND, ADMFLAG_RCON, true);
+    if (!isAdmin && !IsOwner(client))
+    {
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x07FF6666Only the active reservation owner can load a whitelist.");
+        return Plugin_Stop;
+    }
+
+    if (args < 1)
+    {
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] Usage: \x0799FF99!whitelist_id <whitelist.tf ID>");
+        return Plugin_Stop;
+    }
+
+    char whitelistId[PLATFORM_MAX_PATH];
+    GetCmdArg(1, whitelistId, sizeof(whitelistId));
+
+    if (isAdmin)
+    {
+        char message[256];
+        if (AreOwnerCommandArgumentsAllowed(
+            OWNER_WHITELIST_COMMAND, args, whitelistId, whitelistId, message, sizeof(message)
+        ))
+            return Plugin_Continue;
+
+        PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x07FF6666%s", message);
+        return Plugin_Stop;
+    }
+
+    char arguments[MAX_OWNER_COMMAND_LINE + 1];
+    GetCmdArgString(arguments, sizeof(arguments));
+    char operation[MAX_OWNER_COMMAND_NAME] = OWNER_WHITELIST_COMMAND;
+    char commandLine[MAX_OWNER_COMMAND_LINE + 1];
+    int commandLength = Format(commandLine, sizeof(commandLine), "%s %s", operation, arguments);
+    RunInGameOwnerCommand(
+        client, operation, strlen(operation), commandLine, commandLength, args, whitelistId
+    );
+    return Plugin_Stop;
+}
+
 Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
 {
     if (args < 1)
@@ -2488,13 +2551,31 @@ Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
     int operationLength = GetCmdArg(1, operation, sizeof(operation));
     char commandLine[MAX_OWNER_COMMAND_LINE + 1];
     int commandLength = GetCmdArgString(commandLine, sizeof(commandLine));
-    char actorSteamID[32];
-    if (!GetClientAuthId(client, AuthId_SteamID64, actorSteamID, sizeof(actorSteamID)))
-        strcopy(actorSteamID, sizeof(actorSteamID), "unknown");
 
     char firstValue[PLATFORM_MAX_PATH];
     if (args >= 2)
         GetCmdArg(2, firstValue, sizeof(firstValue));
+
+    RunInGameOwnerCommand(
+        client, operation, operationLength, commandLine, commandLength, args - 1, firstValue
+    );
+    return Plugin_Handled;
+}
+
+// Runs a command the owner typed in game, and shows them the result.
+void RunInGameOwnerCommand(
+    int client,
+    char[] operation,
+    int operationLength,
+    const char[] commandLine,
+    int commandLength,
+    int valueArgumentCount,
+    const char[] firstValue
+)
+{
+    char actorSteamID[32];
+    if (!GetClientAuthId(client, AuthId_SteamID64, actorSteamID, sizeof(actorSteamID)))
+        strcopy(actorSteamID, sizeof(actorSteamID), "unknown");
 
     // Running the command can change the reply source, so keep the caller's.
     ReplySource replySource = GetCmdReplySource();
@@ -2509,7 +2590,7 @@ Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
         operationLength,
         commandLine,
         commandLength,
-        args - 1,
+        valueArgumentCount,
         firstValue,
         response,
         sizeof(response),
@@ -2523,19 +2604,19 @@ Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
     {
         if (IsClientConnected(client))
             PrintToChat(client, "\x01[\x07FF6600Summon\x01] \x07FF6666%s", errorMessage);
-        return Plugin_Handled;
+        return;
     }
 
     // A loaded config is already announced to everyone, including the owner.
     if (!IsClientConnected(client) || StrEqual(operation, OWNER_CONFIG_COMMAND))
-        return Plugin_Handled;
+        return;
 
-    if (IsOwnerMapListing(operation, args - 1))
+    if (IsOwnerMapListing(operation, valueArgumentCount))
     {
         ReplyOwnerMapList(client, firstValue);
         if (replySource == SM_REPLY_TO_CHAT && IsClientInGame(client))
             PrintToChat(client, "\x01[\x07FF6600Summon\x01] The output is in your console.");
-        return Plugin_Handled;
+        return;
     }
 
     if (response[0] != '\0')
@@ -2546,8 +2627,6 @@ Action HandleOwnerServerCommand(int client, int args, const char[] trigger)
     {
         PrintToChat(client, "\x01[\x07FF6600Summon\x01] Command \x0799FF99%s\x01 dispatched.", operation);
     }
-
-    return Plugin_Handled;
 }
 
 // A chat message holds one short line, so longer output, such as the player
