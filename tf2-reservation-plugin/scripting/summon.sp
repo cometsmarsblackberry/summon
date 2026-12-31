@@ -22,7 +22,7 @@
 #include <demostf>
 #define REQUIRE_PLUGIN
 
-#define PLUGIN_VERSION "1.6.31"
+#define PLUGIN_VERSION "1.6.33"
 #define PLUGIN_NAME "Summon"
 #define PLAYER_UPDATE_INTERVAL 10.0
 #define PLAYER_JOIN_REFRESH_DELAY 3.0
@@ -117,6 +117,7 @@
 #define MVM_MAX_POPFILE_BYTES 1048576
 // TF2 crashes at 2048.
 #define MVM_MAX_ENTITIES 1900
+#define MVM_MAX_RESTORE_RESTARTS 5
 #define MVM_REV_ID_LEN 16
 #define MVM_POP_DIR "scripts/population"
 #define MVM_FETCH_TIMEOUT 30
@@ -269,6 +270,7 @@ char g_sCustomMvMRevision[32];
 char g_sCustomMvMExpectedName[MAX_MAP_NAME_LENGTH + 32];
 int g_iMvMMaxInvadersRestore;
 int g_iCustomMvMRestoreSeq = -1; // 0 for automatic recovery, positive for a backend request.
+int g_iCustomMvMRestoreRestarts = 0;
 int g_iCustomMvMAckSeq = 0;
 int g_iCustomMvMLastSeq = 0;
 int g_iCustomMvMDownloadGen = 0;
@@ -5461,14 +5463,12 @@ void CleanupCustomMvMFilesExcept(const char[] keepPath)
     delete dir;
 }
 
-bool HasInGameDefender()
+// TF2 starts the game once a player has picked both a team and a class. Until
+// then it has not read the mission and reports no waves, stock missions
+// included.
+bool HasMvMGameStarted()
 {
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && GetClientTeam(i) == TF_TEAM_RED)
-            return true;
-    }
-    return false;
+    return GameRules_GetRoundState() > RoundState_StartGame;
 }
 
 public Action Timer_VerifyCustomMvMLoad(Handle timer, int gen)
@@ -5487,14 +5487,14 @@ public Action Timer_VerifyCustomMvMLoad(Handle timer, int gen)
     }
     if (totalWaves <= 0)
     {
-        if (HasInGameDefender())
+        if (HasMvMGameStarted())
         {
             QuarantineAndRestoreStock("TF2 loaded no waves from the custom mission file.");
             return Plugin_Stop;
         }
-        // On an empty hibernating MvM server TF2 selects m_iszMvMPopfileName
-        // immediately but leaves wave count at 0 until someone joins. Stay
-        // "selected" with all guards armed and confirm on the watchdog tick.
+        // Before the game starts TF2 selects m_iszMvMPopfileName immediately
+        // but leaves the wave count at 0. Stay "selected" with all guards
+        // armed and confirm on the watchdog tick.
         strcopy(g_sCustomMvMStatus, sizeof(g_sCustomMvMStatus), "selected");
         if (g_hCustomMvMWatchdogTimer != INVALID_HANDLE)
             KillTimer(g_hCustomMvMWatchdogTimer);
@@ -5544,6 +5544,7 @@ void RestoreStockMvMMission(int seq)
 {
     g_bCustomMvMActive = false;
     g_iCustomMvMRestoreSeq = seq;
+    g_iCustomMvMRestoreRestarts = 0;
     if (g_hCustomMvMVerifyTimer != INVALID_HANDLE)
     {
         KillTimer(g_hCustomMvMVerifyTimer);
@@ -5570,6 +5571,20 @@ void RestoreStockMvMMission(int seq)
         g_hCustomMvMWatchdogTimer = CreateTimer(1.0, Timer_CustomMvMWatchdog, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
+// After a mission whose first wave TF2 cannot parse, it has no waves at all and
+// does not read the next mission until a round restart. Between waves a restart
+// only starts the round, so it can take a second one.
+bool RestartForStockMvMWaves()
+{
+    if (!HasMvMGameStarted() || GetMvMWaveTotal() > 0
+        || g_iCustomMvMRestoreRestarts >= MVM_MAX_RESTORE_RESTARTS)
+        return false;
+
+    g_iCustomMvMRestoreRestarts++;
+    ServerCommand("mp_restartgame_immediate 1");
+    return true;
+}
+
 public Action Timer_CustomMvMWatchdog(Handle timer)
 {
     if (!IsMannVsMachine() || GetMvMResource() == -1)
@@ -5584,6 +5599,8 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
     // Preserve the players' choice and retire the staged file and its guard.
     if (StrContains(currentPop, "_summon_", false) == -1)
     {
+        if (g_iCustomMvMRestoreSeq >= 0 && RestartForStockMvMWaves())
+            return Plugin_Continue;
         g_hCustomMvMWatchdogTimer = INVALID_HANDLE;
         if (g_iCustomMvMRestoreSeq < 0)
             CleanupCustomMvMFiles();
@@ -5601,7 +5618,7 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
         return Plugin_Continue;
     }
 
-    // An empty server may only initialize waves once a defender joins.
+    // The wave count means nothing until the game has started.
     if (!g_bCustomMvMActive && g_sCustomMvMRevision[0] != '\0' && StrEqual(g_sCustomMvMStatus, "selected"))
     {
         int totalWaves = GetMvMWaveTotal();
@@ -5609,7 +5626,7 @@ public Action Timer_CustomMvMWatchdog(Handle timer)
         {
             ActivateVerifiedCustomMvM(totalWaves);
         }
-        else if (HasInGameDefender())
+        else if (HasMvMGameStarted())
         {
             QuarantineAndRestoreStock("TF2 loaded no waves from the custom mission file.");
         }
