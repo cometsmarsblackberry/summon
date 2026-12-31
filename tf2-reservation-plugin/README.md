@@ -77,7 +77,7 @@ These work only on [Mann vs. Machine](#mann-vs-machine) maps:
 
 | Chat command | Description |
 | --- | --- |
-| `!mvm` | Open a menu for Mann vs. Machine controls: starting or restarting the wave, jumping to a wave, changing missions, giving or taking cash, collecting cash, destroying a tank, and panic. Also available from `!admin` on MvM maps. |
+| `!mvm` | Open a menu for Mann vs. Machine controls: starting or restarting the wave, jumping to a wave, changing missions, giving or taking cash, collecting cash, destroying a tank, and panic. With the [Bomb Path Picker](https://forums.alliedmods.net/showthread.php?p=2788098) plugin installed, **Bomb Path** opens its `!bpp` menu between waves, or during a wave if `tf2_bpp_allow_midwave` is on. Also available from `!admin` on MvM maps. |
 | `!wave <number>` | Change to a wave of the mission. Players get all the money of the waves before it, and their upgrades are refunded. |
 | `!wave_start` | Start the next wave now, without the ready-up. |
 | `!wave_restart` | Restart the running wave. As after losing it, players go back to the upgrades they had when the wave before it ended, and get back the cash they spent since. |

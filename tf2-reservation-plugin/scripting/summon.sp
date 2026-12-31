@@ -105,6 +105,12 @@
 #define MAX_MVM_CASH 30000
 // More than any tank or building has.
 #define MVM_DESTROY_DAMAGE 10000000
+// Opens the menu of the Bomb Path Picker plugin, which servers may not have.
+#define MVM_BOMB_PATH_COMMAND "sm_bpp"
+#define MVM_BOMB_PATH_MIDWAVE_CVAR "tf2_bpp_allow_midwave"
+// Maps choose a random bomb path up to 5.6 seconds after a wave is won or the
+// map is reset, which would replace a path picked before that.
+#define MVM_BOMB_PATH_DELAY 6.0
 // Custom MvM mission limits and paths (relative to tf/).
 #define MVM_MAX_INVADERS 22
 #define MVM_MAX_POPFILE_BYTES 1048576
@@ -250,6 +256,8 @@ bool g_bMvMWaveJump = false;
 // through.
 int g_iMvMRefundClient = 0;
 bool g_bMvMRefunded = false;
+// When the map is done choosing a bomb path itself.
+float g_fMvMBombPathReadyAt = 0.0;
 
 // Custom MvM mission state & independent guard.
 ConVar g_cvMvMMaxInvaders;
@@ -340,6 +348,7 @@ public void OnPluginStart()
     {
         LogError("[summon] Mann vs. Machine events not found; cash changed with !addcash or !removecash may not last");
     }
+    HookEventEx("mvm_wave_complete", Event_MvMWaveComplete, EventHookMode_PostNoCopy);
     AddCommandListener(Listener_MvMJoinTeam, "jointeam");
     AddCommandListener(Listener_MvMJoinTeam, "autoteam");
 
@@ -580,6 +589,7 @@ public void OnMapStart()
 
     ClearMvMCash();
     CleanupCustomMvMFiles();
+    g_fMvMBombPathReadyAt = 0.0;
 }
 
 public void OnConfigsExecuted()
@@ -3489,7 +3499,8 @@ void ShowMvMMenu(int client)
 
     menu.ExitBackButton = true;
 
-    if (IsMvMWaveRunning())
+    bool waveRunning = IsMvMWaveRunning();
+    if (waveRunning)
         menu.AddItem("wave_restart", "Restart Wave");
     else
         menu.AddItem("wave_start", "Start Wave");
@@ -3498,7 +3509,13 @@ void ShowMvMMenu(int client)
     menu.AddItem("mission", "Change Mission");
     menu.AddItem("cash", "Give / Take Cash");
     menu.AddItem("collect_cash", "Collect All Cash");
-    menu.AddItem("kill_tank", "Kill Tank");
+    // A page holds seven items. There are no tanks between waves, when the
+    // bomb path is picked, so one item makes room for the other.
+    bool canPickBombPath = CanPickMvMBombPath();
+    if (canPickBombPath)
+        menu.AddItem("bomb_path", "Bomb Path");
+    if (waveRunning || !canPickBombPath)
+        menu.AddItem("kill_tank", "Kill Tank");
     menu.AddItem("panic", "Panic (Destroy All Robots & Tanks)");
     menu.Display(client, 30);
 }
@@ -3547,6 +3564,10 @@ public int MvMMenuHandler(Menu menu, MenuAction action, int param1, int param2)
         {
             Command_MvMCollectCash(param1, 0);
         }
+        else if (StrEqual(info, "bomb_path"))
+        {
+            OpenMvMBombPathMenu(param1);
+        }
         else if (StrEqual(info, "kill_tank"))
         {
             ShowMvMKillTankMenu(param1);
@@ -3566,6 +3587,41 @@ public int MvMMenuHandler(Menu menu, MenuAction action, int param1, int param2)
         delete menu;
     }
     return 0;
+}
+
+// The Bomb Path Picker refuses to open during a wave unless its CVar allows it.
+bool CanPickMvMBombPath()
+{
+    if (!CommandExists(MVM_BOMB_PATH_COMMAND))
+        return false;
+    if (!IsMvMWaveRunning())
+        return true;
+
+    ConVar allowMidwave = FindConVar(MVM_BOMB_PATH_MIDWAVE_CVAR);
+    return allowMidwave != null && allowMidwave.BoolValue;
+}
+
+void OpenMvMBombPathMenu(int client)
+{
+    if (!CanPickMvMBombPath())
+    {
+        ReplyMvM(client, true, "The bomb path cannot be changed during a wave.");
+        return;
+    }
+
+    float wait = g_fMvMBombPathReadyAt - GetGameTime();
+    if (wait > 0.0)
+    {
+        int seconds = RoundToCeil(wait);
+        ReplyMvM(
+            client, true, "The map is still choosing a bomb path. Try again in %d second%s.",
+            seconds, seconds == 1 ? "" : "s"
+        );
+        ShowMvMMenu(client);
+        return;
+    }
+
+    FakeClientCommandEx(client, MVM_BOMB_PATH_COMMAND);
 }
 
 void ShowMvMConfirmMenu(int client, const char[] actionName, const char[] title)
@@ -4573,8 +4629,15 @@ bool HasMvMCashChanges()
 
 public void Event_MvMRoundStart(Event event, const char[] name, bool dontBroadcast)
 {
+    g_fMvMBombPathReadyAt = GetGameTime() + MVM_BOMB_PATH_DELAY;
+
     if (HasMvMCashChanges())
         RestoreMvMTeamCash();
+}
+
+public void Event_MvMWaveComplete(Event event, const char[] name, bool dontBroadcast)
+{
+    g_fMvMBombPathReadyAt = GetGameTime() + MVM_BOMB_PATH_DELAY;
 }
 
 // Fired when the wave is changed and when a mission is loaded.
