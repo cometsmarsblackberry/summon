@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,14 +17,16 @@ from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.models.mvm_mission import MvMMissionRevision
 from app.models.reservation import Reservation
 
 
 logger = logging.getLogger(__name__)
 
 REVISION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+STAGED_POPFILE_RE = re.compile(r"_summon_([0-9a-f]{16})$")
 ACTION_COOLDOWN_SECONDS = 10.0
-MAX_REVISIONS_PER_RESERVATION = 10
+MAX_MISSIONS_PER_RESERVATION = 10
 
 
 @dataclass
@@ -76,10 +79,11 @@ def is_valid_revision_id(value: str | None) -> bool:
 def sanitize_display_label(filename: str | None) -> str:
     """Produce a safe display-only label from an uploaded filename.
 
-    Never used in filesystem paths or console commands.
+    Never used in filesystem paths or console commands. An upload replaces the
+    mission with the same label, so keep different names different.
     """
     base = Path((filename or "mission.pop").replace("\\", "/")).name
-    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", base).strip(" ._")
+    cleaned = "".join(char if char.isprintable() else "_" for char in base).strip(" .")
     if not cleaned:
         cleaned = "mission.pop"
     return cleaned[:100]
@@ -199,6 +203,48 @@ def cooldown_remaining(reservation_number: int, now: float | None = None) -> flo
     ts = time.monotonic() if now is None else now
     rem = ACTION_COOLDOWN_SECONDS - (ts - state.last_action_at)
     return max(0.0, rem)
+
+
+def mission_key(revision: MvMMissionRevision) -> tuple[str, str]:
+    """Identify a mission across its uploads: a new upload replaces the last one."""
+    return revision.map_name, revision.display_label.casefold()
+
+
+def revisions_in_use(
+    reservation_number: int, revisions: Sequence[MvMMissionRevision]
+) -> set[str]:
+    """Return the revisions the server is playing or was told to load."""
+    state = _states.get(reservation_number)
+    if state is not None and state.mvm_custom_status == "stock":
+        return set()
+    if state is None or state.mvm_popfile is None:
+        # Nothing reported since a restart, so go by what was last saved.
+        used = {rev.revision_id for rev in revisions if rev.status in ("selected", "applied")}
+    else:
+        used = set(STAGED_POPFILE_RE.findall(state.mvm_popfile))
+    if (
+        state is not None
+        and state.revision_id
+        and state.action in ("load", "replace")
+        and state.mvm_custom_status not in ("failed", "quarantined")
+    ):
+        used.add(state.revision_id)
+    return used
+
+
+def current_revisions(
+    reservation_number: int, revisions: Sequence[MvMMissionRevision]
+) -> list[MvMMissionRevision]:
+    """Drop replaced uploads that the server no longer uses, newest first."""
+    used = revisions_in_use(reservation_number, revisions)
+    current = []
+    seen = set()
+    for revision in sorted(revisions, key=lambda rev: rev.id, reverse=True):
+        key = mission_key(revision)
+        if key not in seen or revision.revision_id in used:
+            current.append(revision)
+        seen.add(key)
+    return current
 
 
 async def set_desired_action(

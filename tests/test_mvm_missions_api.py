@@ -108,11 +108,23 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
     def _csrf_headers(self):
         return {"X-Requested-With": "Summon", "Sec-Fetch-Site": "same-origin"}
 
-    def _upload(self, raw=MINIMAL_DECOY_POP.encode()):
+    def _upload(self, raw=MINIMAL_DECOY_POP.encode(), name="sample.pop"):
         return self.client.post(
             self.path + "/upload", headers=self._csrf_headers(),
-            files={"file": ("sample.pop", raw, "text/plain")},
+            files={"file": (name, raw, "text/plain")},
         )
+
+    def _remove(self, revision, headers=None):
+        return self.client.delete(
+            f"{self.path}/{revision}", headers=headers or self._csrf_headers()
+        )
+
+    def _revisions(self):
+        return [rev["revision_id"] for rev in self.client.get(self.path).json()["revisions"]]
+
+    def _stored(self):
+        folder = self.missions_dir / str(self.res_id)
+        return {path.stem for path in folder.iterdir()} if folder.exists() else set()
 
     def _action(self, action, revision=None):
         return self.client.post(
@@ -361,13 +373,14 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(multiple.status_code, 400)
         self.assertFalse(self.missions_dir.exists())
 
-    async def test_upload_file_size_and_revision_quota(self):
+    async def test_upload_file_size_and_mission_quota(self):
         self.assertEqual(self._upload(b"invalid").status_code, 422)
         exact = MINIMAL_DECOY_POP.encode().ljust(MAX_UPLOAD_BYTES, b" ")
         self.assertEqual(self._upload(exact + b" ").status_code, 413)
         self.assertEqual(self._upload(exact).status_code, 200)
-        for _ in range(mvm_missions.MAX_REVISIONS_PER_RESERVATION - 2):
-            self.assertEqual(self._upload().status_code, 200)
+        limit = mvm_missions.MAX_MISSIONS_PER_RESERVATION
+        for i in range(limit - 2):
+            self.assertEqual(self._upload(name=f"mission {i}.pop").status_code, 200)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
         ) as client:
@@ -380,12 +393,112 @@ class MvMMissionAPITests(unittest.IsolatedAsyncioTestCase):
             ))
         self.assertEqual(sorted(r.status_code for r in responses), [200, 429])
         mvm_missions.clear_mission_state(77)
-        self.assertEqual(self._upload().status_code, 429)
-        files = list((self.missions_dir / str(self.res_id)).iterdir())
-        self.assertEqual(len(files), mvm_missions.MAX_REVISIONS_PER_RESERVATION)
+        self.assertEqual(self._upload(name="one more.pop").status_code, 429)
+        self.assertEqual(len(self._stored()), limit)
         async with self.session_maker() as db:
             revisions = (await db.scalars(select(MvMMissionRevision))).all()
-            self.assertEqual(len(revisions), len(files))
+            self.assertEqual({rev.revision_id for rev in revisions}, self._stored())
+
+        # A full list still takes a new version of a mission, and removing one
+        # makes room for another.
+        updated = self._upload(name="Mission 0.pop").json()["revision"]["revision_id"]
+        self.assertEqual(len(self._stored()), limit)
+        self.assertEqual(self._upload(name="one more.pop").status_code, 429)
+        self.assertEqual(self._remove(updated).status_code, 200)
+        self.assertEqual(self._upload(name="one more.pop").status_code, 200)
+
+    async def test_uploads_for_other_maps_wait_for_that_map(self):
+        with patch.object(mvm_missions, "ACTION_COOLDOWN_SECONDS", 0.0):
+            here = self._upload(name="anything.pop").json()["revision"]
+            self.assertEqual(here["map_name"], "mvm_decoy")
+            # Only Decoy has this spawn, so Coal Town's check has to change it.
+            raw = MINIMAL_DECOY_POP.replace("Where spawnbot", "Where spawnbot_left").encode()
+            self.assertEqual(self._upload(raw, "mvm_decoy_spawn.pop").json()["warnings"], [])
+            changed, = self._upload(raw, "mvm_coaltown_spawn.pop").json()["warnings"]
+            self.assertEqual(changed["code"], "invalid_spawn")
+            later = self._upload(name="MVM_Coaltown_later.pop").json()["revision"]
+            self.assertEqual(later["map_name"], "mvm_coaltown")
+            self.assertEqual(self._action("load", later["revision_id"]).status_code, 409)
+            unsupported = self._upload(name="mvm_isolation_rc3.pop").json()["revision"]
+            self.assertEqual(unsupported["map_name"], "mvm_decoy")
+
+            self.client.post(
+                "/internal/reservations/77/players", headers={"X-API-Key": "res-key-77"},
+                json={"map": "mvm_coaltown", "player_count": 1, "mvm_mode": True,
+                      "mvm_popfile": "mvm_coaltown", "mvm_custom_status": "stock", "mvm_ack_seq": 0},
+            )
+            self.assertEqual(self._action("load", later["revision_id"]).status_code, 200)
+            self.assertEqual(self._action("load", here["revision_id"]).status_code, 409)
+
+            # Missions can be prepared from a map without custom missions too.
+            mvm_missions.get_mission_state(77).reported_map = "mvm_isolation_rc3"
+            self.assertEqual(self._upload(name="anything.pop").status_code, 400)
+            self.assertEqual(self._upload(name="mvm_decoy_ahead.pop").status_code, 200)
+
+    async def test_uploading_a_name_again_replaces_the_mission(self):
+        first = self._upload(name="a.pop").json()["revision"]["revision_id"]
+        other = self._upload(name="b.pop").json()["revision"]["revision_id"]
+        other_map = self._upload(name="mvm_coaltown_a.pop").json()["revision"]["revision_id"]
+        second = self._upload(name="A.pop").json()["revision"]["revision_id"]
+        self.assertEqual(self._revisions(), [second, other_map, other])
+        self.assertEqual(self._stored(), {second, other_map, other})
+        self.assertEqual(self._action("load", first).status_code, 404)
+
+        # The version being played stays until the server is done with it.
+        seq = self._action("load", second).json()["seq"]
+        third = self._upload(name="a.pop").json()["revision"]["revision_id"]
+        self.assertEqual(self._revisions(), [third, second, other_map, other])
+        self._heartbeat("active", seq, second)
+        fourth = self._upload(name="a.pop").json()["revision"]["revision_id"]
+        self.assertEqual(self._revisions(), [fourth, second, other_map, other])
+        mvm_missions.clear_mission_state(77)
+        self.assertEqual(self._revisions(), [fourth, second, other_map, other])
+        self._heartbeat("stock", seq)
+        self.assertEqual(self._revisions(), [fourth, other_map, other])
+        self._upload(name="b.pop")
+        self.assertNotIn(second, self._stored())
+
+    async def test_different_names_stay_different_missions(self):
+        for name in ("ミッション一.pop", "ミッション二.pop", "a!.pop", "a?.pop"):
+            self.assertEqual(self._upload(name=name).json()["revision"]["display_label"], name)
+        self.assertEqual(len(self._revisions()), 4)
+
+    async def test_remove_mission(self):
+        playing = self._upload(name="playing.pop").json()["revision"]["revision_id"]
+        failing = self._upload(name="failing.pop").json()["revision"]["revision_id"]
+        self.assertEqual(self._remove(playing, headers={"X-Requested-With": "x"}).status_code, 403)
+        self.current_user = self.other
+        self.assertEqual(self._remove(playing).status_code, 404)
+        self.current_user = self.owner
+        self.assertEqual(self._remove("0" * 16).status_code, 404)
+
+        with patch.object(mvm_missions, "ACTION_COOLDOWN_SECONDS", 0.0):
+            seq = self._action("load", playing).json()["seq"]
+            self.assertEqual(self._remove(playing).status_code, 409)
+            self._heartbeat("active", seq, playing)
+            self.assertEqual(self._remove(playing).status_code, 409)
+
+            # A mission that failed to load can go, the one still running cannot.
+            seq = self._action("load", failing).json()["seq"]
+            self.assertEqual(self._remove(failing).status_code, 409)
+            self.client.post(
+                "/internal/reservations/77/players", headers={"X-API-Key": "res-key-77"},
+                json={"map": "mvm_decoy", "player_count": 1, "mvm_mode": True,
+                      "mvm_popfile": f"mvm_decoy_summon_{playing}", "mvm_custom_status": "failed",
+                      "mvm_custom_revision": failing, "mvm_custom_error": "A wave is running.",
+                      "mvm_ack_seq": seq},
+            )
+            self.assertEqual(self._remove(playing).status_code, 409)
+            self.assertEqual(self._remove(failing).status_code, 200)
+
+            # A replaced version must not come back once the new one is removed.
+            newer = self._upload(name="playing.pop").json()["revision"]["revision_id"]
+            seq = self._action("restore").json()["seq"]
+            self._heartbeat("stock", seq)
+            self.assertEqual(self._revisions(), [newer])
+            self.assertEqual(self._remove(newer).status_code, 200)
+        self.assertEqual(self._revisions(), [])
+        self.assertEqual(self._stored(), set())
 
     async def test_full_upload_load_fetch_confirm_quarantine_cleanup_flow(self):
         # 1. CSRF rejected without header

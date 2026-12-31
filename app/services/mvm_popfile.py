@@ -522,6 +522,15 @@ def is_approved_mvm_map(map_name: str | None) -> bool:
     return map_name.strip().lower() in _load_map_profiles()
 
 
+def map_from_filename(filename: str) -> str | None:
+    """Return the approved map a mission is named after, as in mvm_decoy_advanced.pop."""
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for map_name in _load_map_profiles():
+        if name.startswith(map_name) and not name[len(map_name):len(map_name) + 1].isalnum():
+            return map_name
+    return None
+
+
 def get_map_profile_info(map_name: str) -> dict[str, Any] | None:
     profile = _load_map_profiles().get(map_name.strip().lower())
     if profile is None:

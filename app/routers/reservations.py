@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -45,7 +45,7 @@ from app.services.runtime import (
 )
 from app.i18n import t
 from app.services.failure_messages import public_failure_reason
-from app.services.mvm_missions import MAX_REVISIONS_PER_RESERVATION
+from app.services.mvm_missions import MAX_MISSIONS_PER_RESERVATION
 from app.services.mvm_popfile import MAX_LIBRARIES, MAX_UPLOAD_BYTES
 from app.utils.maps import is_valid_map_name
 
@@ -1018,7 +1018,7 @@ async def kick_player(
 
 
 # ============================================================================
-# Custom MvM Missions (owner upload, validate, load, replace, restore)
+# Custom MvM Missions (owner upload, validate, load, replace, restore, remove)
 # ============================================================================
 
 
@@ -1101,7 +1101,11 @@ async def get_mvm_mission_status(
         user, await get_reservation_by_id(reservation_id, db)
     )
     from app.models.mvm_mission import MvMMissionRevision
-    from app.services.mvm_missions import cooldown_remaining, get_mission_state
+    from app.services.mvm_missions import (
+        cooldown_remaining,
+        current_revisions,
+        get_mission_state,
+    )
     from app.services.mvm_popfile import approved_mvm_maps, get_map_profile_info, is_approved_mvm_map
 
     runtime_allowed = (
@@ -1114,10 +1118,8 @@ async def get_mvm_mission_status(
     result = await db.execute(
         select(MvMMissionRevision)
         .where(MvMMissionRevision.reservation_id == reservation.id)
-        .order_by(MvMMissionRevision.id.desc())
-        .limit(MAX_REVISIONS_PER_RESERVATION)
     )
-    revisions = list(result.scalars().all())
+    revisions = current_revisions(reservation.reservation_number, result.scalars().all())
 
     live_status = "stock"
     if state and state.mvm_custom_status:
@@ -1237,7 +1239,12 @@ async def upload_mvm_mission(
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Upload, repair where needed, and privately store one .pop revision."""
+    """Upload, repair where needed, and privately store one mission.
+
+    A file named after a supported map is checked for that map, so missions can
+    be uploaded before the server changes to it. Any other name uses the current
+    map. Uploading a name again replaces that mission.
+    """
     _require_same_origin_csrf(request)
     reservation = _active_command_reservation_or_error(
         user, await get_reservation_by_id(reservation_id, db)
@@ -1246,19 +1253,14 @@ async def upload_mvm_mission(
 
     from app.models.mvm_mission import MvMMissionRevision
     from app.services.mvm_missions import (
+        current_revisions,
         delete_revision_bytes,
         generate_revision_id,
+        mission_key,
         sanitize_display_label,
         store_revision_bytes,
     )
-    from app.services.mvm_popfile import is_approved_mvm_map, validate_popfile
-
-    real_map = _effective_mvm_map(reservation)
-    if not is_approved_mvm_map(real_map):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Custom MvM missions are not enabled for map '{real_map}'.",
-        )
+    from app.services.mvm_popfile import is_approved_mvm_map, map_from_filename, validate_popfile
 
     filename, raw_bytes, libraries = await _read_mvm_upload(request)
     if not filename.lower().endswith(".pop"):
@@ -1279,9 +1281,16 @@ async def upload_mvm_mission(
             },
         )
 
+    mission_map = map_from_filename(filename) or _effective_mvm_map(reservation)
+    if not is_approved_mvm_map(mission_map):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Custom MvM missions are not enabled for map '{mission_map}'.",
+        )
+
     # Large missions take a while. Keep other requests responsive meanwhile.
     async with _mvm_validation_lock:
-        validation = await asyncio.to_thread(validate_popfile, raw_bytes, real_map, libraries=libraries)
+        validation = await asyncio.to_thread(validate_popfile, raw_bytes, mission_map, libraries=libraries)
     warnings = [warning.to_dict() for warning in validation.warnings]
     if not validation.ok or validation.canonical_bytes is None or validation.summary is None:
         return JSONResponse(
@@ -1300,7 +1309,7 @@ async def upload_mvm_mission(
     rev = MvMMissionRevision(
         reservation_id=reservation.id,
         revision_id=revision_id,
-        map_name=real_map,
+        map_name=mission_map,
         display_label=display_label,
         sha256=validation.summary.sha256,
         size_bytes=validation.summary.size_bytes,
@@ -1314,28 +1323,36 @@ async def upload_mvm_mission(
     # Count after acquiring SQLite's write lock so simultaneous uploads
     # cannot both claim the last slot. Only committed revisions count.
     await db.flush()
-    count = await db.scalar(
-        select(func.count()).select_from(MvMMissionRevision)
-        .where(MvMMissionRevision.reservation_id == reservation.id)
-    )
-    if count > MAX_REVISIONS_PER_RESERVATION:
+    revisions = (await db.scalars(
+        select(MvMMissionRevision).where(MvMMissionRevision.reservation_id == reservation.id)
+    )).all()
+    if len({mission_key(revision) for revision in revisions}) > MAX_MISSIONS_PER_RESERVATION:
         await db.rollback()
         raise HTTPException(
-            429, f"Each reservation can upload up to {MAX_REVISIONS_PER_RESERVATION} missions."
+            429,
+            f"A reservation can hold up to {MAX_MISSIONS_PER_RESERVATION} missions."
+            " Remove one to upload another.",
         )
+    current = current_revisions(reservation.reservation_number, revisions)
+    replaced = [revision.revision_id for revision in revisions if revision not in current]
+    await db.execute(
+        delete(MvMMissionRevision).where(MvMMissionRevision.revision_id.in_(replaced))
+    )
     store_revision_bytes(reservation_id, revision_id, validation.canonical_bytes)
     try:
         await db.commit()
     except Exception:
         delete_revision_bytes(reservation_id, revision_id)
         raise
+    for replaced_id in replaced:
+        delete_revision_bytes(reservation_id, replaced_id)
     await db.refresh(rev)
 
     logger.info(
         "Uploaded validated MvM mission reservation=%s actor=%s map=%s revision=%s bytes=%s waves=%s",
         reservation.reservation_number,
         user.steam_id,
-        real_map,
+        mission_map,
         revision_id,
         rev.size_bytes,
         rev.wave_count,
@@ -1406,20 +1423,20 @@ async def _apply_mvm_mission_action(
     if rev.map_name != real_map:
         raise HTTPException(
             status_code=409,
-            detail=f"Revision was validated for {rev.map_name}, but the server is on {real_map}.",
+            detail=f"This mission is for {rev.map_name}, but the server is on {real_map}.",
         )
 
     if read_revision_bytes(reservation.id, rev.revision_id) is None:
         raise HTTPException(status_code=404, detail="Stored mission file is unavailable.")
 
-    # A quarantine may have arrived after the initial read.
+    # A quarantine or removal may have arrived after the initial read.
     selected = await db.execute(
         update(MvMMissionRevision)
         .where(MvMMissionRevision.id == rev.id, MvMMissionRevision.status != "quarantined")
         .values(status="selected", selected_at=datetime.now(timezone.utc), failure_reason=None)
     )
     if not selected.rowcount:
-        raise HTTPException(409, "This mission revision is quarantined.")
+        raise HTTPException(409, "This mission is no longer available.")
     state = await set_desired_action(
         db, reservation,
         action=action,
@@ -1524,3 +1541,51 @@ async def restore_stock_mvm_mission(
         "map_name": real_map,
         "seq": state.seq,
     }
+
+
+@router.delete("/{reservation_id}/mvm-mission/{revision_id}")
+async def remove_mvm_mission(
+    reservation_id: int,
+    revision_id: str,
+    request: Request,
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove an uploaded mission that the server is not using."""
+    _require_same_origin_csrf(request)
+    reservation = _active_command_reservation_or_error(
+        user, await get_reservation_by_id(reservation_id, db)
+    )
+
+    from app.models.mvm_mission import MvMMissionRevision
+    from app.services.mvm_missions import delete_revision_bytes, mission_key, revisions_in_use
+
+    revisions = (await db.scalars(
+        select(MvMMissionRevision).where(MvMMissionRevision.reservation_id == reservation.id)
+    )).all()
+    rev = next((revision for revision in revisions if revision.revision_id == revision_id), None)
+    if rev is None:
+        raise HTTPException(status_code=404, detail="Mission revision not found.")
+    used = revisions_in_use(reservation.reservation_number, revisions)
+    if revision_id in used:
+        raise HTTPException(
+            status_code=409, detail="Switch the server to another mission before removing this one."
+        )
+
+    # Take replaced uploads of the mission along, or the last one would reappear.
+    removed = [
+        revision.revision_id for revision in revisions
+        if mission_key(revision) == mission_key(rev) and revision.revision_id not in used
+    ]
+    await db.execute(
+        delete(MvMMissionRevision).where(MvMMissionRevision.revision_id.in_(removed))
+    )
+    await db.commit()
+    for removed_id in removed:
+        delete_revision_bytes(reservation.id, removed_id)
+
+    logger.info(
+        "Removed MvM mission reservation=%s actor=%s map=%s revision=%s",
+        reservation.reservation_number, user.steam_id, rev.map_name, revision_id,
+    )
+    return {"ok": True}
